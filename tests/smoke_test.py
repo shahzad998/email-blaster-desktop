@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import auth, services as svc  # noqa: E402
 from app.csv_import import analyze_csv, commit_rows  # noqa: E402
-from app.database import connect, init_db, TABLES  # noqa: E402
+from app.database import SCHEMA, connect, init_db, TABLES  # noqa: E402
 from app.personalization import render, variables_for_contact  # noqa: E402
 from app.queue_worker import QueueWorker, reserve_pacing  # noqa: E402
 from app.smtp_sender import SmtpPool  # noqa: E402
@@ -2275,6 +2275,153 @@ class NoUrduTextTest(unittest.TestCase):
                         f"{path.relative_to(root)}:{i} has Roman Urdu '{word}': {line.strip()}")
             checked += 1
         self.assertGreater(checked, 10)
+
+
+class UserApprovalTest(unittest.TestCase):
+    """Self-registered accounts are pending until an admin approves them."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.admin = make_user(self.conn)
+        # Self-registration is closed by default after the first account;
+        # open it so the approval flow is reachable.
+        self._patch = mock.patch.object(
+            auth, "load_settings", return_value={"allow_registration": True})
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _register_second(self):
+        ok, msg, user = auth.register(self.conn, "Second", "second@example.com",
+                                      "password123")
+        self.assertTrue(ok, msg)
+        return user
+
+    def test_self_registered_user_is_pending_until_admin_approves(self):
+        user = self._register_second()
+        self.assertEqual(user["status"], "pending")
+        ok, msg, _ = auth.authenticate(self.conn, "second@example.com", "password123")
+        self.assertFalse(ok)
+        self.assertIn("pending admin approval", msg)
+        # A pending user cannot approve anyone (not an admin).
+        ok, msg = auth.approve_user(self.conn, user["id"], user["id"])
+        self.assertFalse(ok)
+        self.assertIn("Only an admin", msg)
+        # Admin approves; the account can sign in now.
+        ok, msg = auth.approve_user(self.conn, self.admin["id"], user["id"])
+        self.assertTrue(ok, msg)
+        ok, msg, user = auth.authenticate(self.conn, "second@example.com", "password123")
+        self.assertTrue(ok, msg)
+        self.assertEqual(user["status"], "active")
+
+    def test_approve_refuses_non_pending_accounts(self):
+        ok, msg = auth.approve_user(self.conn, self.admin["id"], self.admin["id"])
+        self.assertFalse(ok)
+        self.assertIn("active", msg)
+        ok, msg = auth.approve_user(self.conn, self.admin["id"], 9999)
+        self.assertFalse(ok)
+        self.assertIn("not found", msg)
+
+    def test_admin_created_user_is_active_immediately(self):
+        ok, msg, user = auth.create_user_by_admin(
+            self.conn, self.admin["id"], "Direct", "direct@example.com", "password123")
+        self.assertTrue(ok, msg)
+        self.assertEqual(user["status"], "active")
+        ok, _, _ = auth.authenticate(self.conn, "direct@example.com", "password123")
+        self.assertTrue(ok)
+
+    def test_pending_user_has_no_usable_session(self):
+        user = self._register_second()
+        session_path = os.path.join(self.tmp.name, ".session.json")
+        auth.create_session(self.conn, user["id"], session_path)
+        self.assertIsNone(auth.load_session(self.conn, session_path))
+
+    def test_old_database_migrates_to_pending_status(self):
+        # A DB built with the old users CHECK (no 'pending') must accept
+        # a pending registration after init_db migrates it.
+        old_db = os.path.join(self.tmp.name, "old.db")
+        old = connect(old_db)
+        old.executescript(SCHEMA.replace(
+            "'active','inactive','suspended','pending'",
+            "'active','inactive','suspended'"))
+        old.commit()
+        old.close()
+        conn = connect(old_db)
+        init_db(conn)
+        sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'"
+        ).fetchone()[0]
+        self.assertIn("'pending'", sql)
+        make_user(conn)
+        ok, msg, user = auth.register(conn, "Second", "second@example.com",
+                                      "password123")
+        self.assertTrue(ok, msg)
+        self.assertEqual(user["status"], "pending")
+        conn.close()
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class UsersPageApproveTest(unittest.TestCase):
+    """The Approve button on the Users page really activates a pending account."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.admin = make_user(self.conn)
+        self._patch = mock.patch.object(
+            auth, "load_settings", return_value={"allow_registration": True})
+        self._patch.start()
+        ok, msg, self.pending = auth.register(
+            self.conn, "Second", "second@example.com", "password123")
+        assert ok, msg
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = types.SimpleNamespace(conn=self.conn, user=self.admin,
+                                         pal=palette("light"))
+        self.page = pages_admin.UsersPage(self.root, self.app)
+        self.page.pack()
+        self.calls = {"info": [], "error": [], "warn": []}
+        self._orig = {n: getattr(pages_admin, n)
+                      for n in ("info", "error", "warn", "confirm")}
+        pages_admin.info = lambda p, m, title="MailerPro": self.calls["info"].append(m)
+        pages_admin.error = lambda p, m, title="MailerPro": self.calls["error"].append(m)
+        pages_admin.warn = lambda p, m, title="MailerPro": self.calls["warn"].append(m)
+        pages_admin.confirm = lambda p, m, title="Confirm": True
+
+    def tearDown(self):
+        for name, fn in self._orig.items():
+            setattr(pages_admin, name, fn)
+        self._patch.stop()
+        self.root.destroy()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_approve_button_activates_pending_user(self):
+        self.page.refresh()
+        self.root.update_idletasks()
+        item = next(i for i in self.page.tree.get_children()
+                    if self.page.tree.item(i)["values"][2] == "second@example.com")
+        self.page.tree.selection_set(item)
+        self.page.approve_user()
+        self.assertEqual(
+            self.conn.execute("SELECT status FROM users WHERE email=?",
+                              ("second@example.com",)).fetchone()[0], "active")
+        self.assertTrue(any("approved" in m for m in self.calls["info"]))
+        # Approving again is refused with the reason, not a silent no-op.
+        # (refresh() rebuilds the tree, so select the row again first.)
+        item = next(i for i in self.page.tree.get_children()
+                    if self.page.tree.item(i)["values"][2] == "second@example.com")
+        self.page.tree.selection_set(item)
+        self.page.approve_user()
+        self.assertTrue(any("active" in m for m in self.calls["error"]))
 
 
 if __name__ == "__main__":

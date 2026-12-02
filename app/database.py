@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin','user')),
   can_manage_own_smtp INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','inactive','suspended')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','inactive','suspended','pending')),
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -251,6 +251,19 @@ def connect(db_path: str) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # Admin approval (2026-12-02): users.status gained 'pending'. A DB
+    # created before that has the old CHECK, which would reject a
+    # pending insert — rebuild the table once, keeping every row.
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'"
+    ).fetchone()
+    if row and "'pending'" not in (row[0] or ""):
+        start = SCHEMA.index("CREATE TABLE IF NOT EXISTS users (")
+        end = SCHEMA.index(");", start) + 2
+        conn.execute("ALTER TABLE users RENAME TO users_old")
+        conn.execute(SCHEMA[start:end])
+        conn.execute("INSERT INTO users SELECT * FROM users_old")
+        conn.execute("DROP TABLE users_old")
     # Web mailerpro.sql UNIQUEs that CREATE TABLE IF NOT EXISTS cannot
     # add to an existing database: one list/template name per user.
     # (CREATE UNIQUE INDEX fails on a DB that already has duplicates —

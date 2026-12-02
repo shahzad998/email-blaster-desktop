@@ -3,6 +3,10 @@
 - First account on an empty install becomes admin; afterwards
   registration is closed unless ``allow_registration`` is on
   (admin creates further users from the Users page instead).
+- A self-registered account is ``pending`` until an admin approves
+  it (Users page → Approve); pending accounts cannot sign in.
+  Admin-created accounts are active immediately. The first account
+  is admin and active, so there is always someone who can approve.
 - Password minimum 8 characters; login errors are deliberately generic.
 - Failed logins rate-limited: 5 failures / 15 minutes per email
   (backed by audit_logs, as in the web app).
@@ -69,14 +73,20 @@ def register(conn, name: str, email: str, password: str):
         return False, "An account with that email already exists.", None
     is_first = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
     role = "admin" if is_first else "user"
+    # The first account is admin and active, so there is always someone
+    # who can approve. Every later self-registration waits for an
+    # admin to approve it (Users page -> Approve).
+    status = "active" if is_first else "pending"
     cur = conn.execute(
-        "INSERT INTO users (name, email, password_hash, role, can_manage_own_smtp)"
-        " VALUES (?,?,?,?,?)",
-        (name, email, hash_password(password), role, 1 if role == "admin" else 0))
+        "INSERT INTO users (name, email, password_hash, role, can_manage_own_smtp, status)"
+        " VALUES (?,?,?,?,?,?)",
+        (name, email, hash_password(password), role, 1 if role == "admin" else 0, status))
     conn.commit()
     user = get_user(conn, cur.lastrowid)
     _audit(conn, user["id"], "user_registered", "user", user["id"])
-    return True, f"Account created ({role}).", user
+    if is_first:
+        return True, "Account created (admin).", user
+    return True, "Account created. An admin must approve it before you can sign in.", user
 
 
 def create_user_by_admin(conn, admin_id, name, email, password, role="user"):
@@ -113,6 +123,10 @@ def authenticate(conn, email: str, password: str):
     if row is None or not verify_password(password, row["password_hash"]):
         _audit(conn, row["id"] if row else None, "login_failed", meta={"email": email})
         return False, "Invalid email or password.", None
+    if row["status"] == "pending":
+        _audit(conn, row["id"], "login_blocked", "user", row["id"],
+               {"email": email, "status": "pending"})
+        return False, "Your account is pending admin approval. Please wait for an admin to approve it.", None
     if row["status"] != "active":
         _audit(conn, row["id"], "login_blocked", "user", row["id"],
                {"email": email, "status": row["status"]})
@@ -243,6 +257,24 @@ def set_smtp_permission(conn, admin_id, user_id, allowed: bool):
            {"can_manage_own_smtp": allowed})
     return True, ("User can now add their own SMTP servers." if allowed
                   else "SMTP permission revoked for this user.")
+
+
+def approve_user(conn, admin_id, user_id):
+    """Admin approval for a self-registered account: pending -> active.
+    Only pending accounts can be approved; anything else is refused
+    with the reason (an admin-created account is already active)."""
+    if not _require_admin(conn, admin_id):
+        return False, "Only an admin can approve accounts."
+    target = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if target is None:
+        return False, "User not found."
+    if target["status"] != "pending":
+        return False, (f"Only pending accounts can be approved "
+                       f"(this account is {target['status']}).")
+    conn.execute("UPDATE users SET status='active' WHERE id=?", (user_id,))
+    conn.commit()
+    _audit(conn, admin_id, "user_approved", "user", user_id)
+    return True, f"Account '{target['name']}' approved — they can now sign in."
 
 
 def set_user_status(conn, admin_id, user_id, status: str):

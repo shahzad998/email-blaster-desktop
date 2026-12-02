@@ -287,6 +287,8 @@ class UsersPage(ttk.Frame):
         ttk.Button(btns, text="Delete", command=self.delete_user).pack(side="left", padx=2)
         ttk.Button(btns, text="Toggle SMTP permission", command=self.toggle_smtp).pack(side="left", padx=2)
         ttk.Button(btns, text="Set status…", command=self.set_status).pack(side="left", padx=2)
+        ttk.Button(btns, text="Approve", style="ActionGreen.TButton",
+                   command=self.approve_user).pack(side="left", padx=2)
         self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("email", "Email"),
                                      ("role", "Role"), ("smtp", "Can manage SMTP"),
                                      ("status", "Status"), ("joined", "Joined")], {"email": 260})
@@ -354,6 +356,17 @@ class UsersPage(ttk.Frame):
             return
         ok, msg = auth.set_smtp_permission(self.app.conn, self.app.user["id"], u["id"],
                                             not bool(u["can_manage_own_smtp"]))
+        (info if ok else error)(self, msg)
+        self.refresh()
+
+    def approve_user(self):
+        """Admin approval for a self-registered account (pending ->
+        active). The button is always clickable; the service refuses
+        with the exact reason when the account is not pending."""
+        u = self._selected()
+        if not u:
+            return
+        ok, msg = auth.approve_user(self.app.conn, self.app.user["id"], u["id"])
         (info if ok else error)(self, msg)
         self.refresh()
 

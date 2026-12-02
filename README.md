@@ -445,3 +445,11 @@ Shahzad asked for nothing in Urdu anywhere — no notification or anything — e
 ### Merge 2026-12-02 — Shahzad's UI styling (settings + campaigns)
 
 Shahzad's own commit `0ce88c8c` ("Enhance UI styling and layout for settings and campaigns pages") merged in: coloured action buttons on campaigns (purple/blue/teal/green/orange/red/grey per action), a modern progress bar style, a bordered workspace frame, restyled Settings page (bigger title, wider entries, Settings entry style). None of my work was reverted — dashboard fit, auto-hide scrollbars, Select All, English popup and the NoUrdu test all still in place, verified by the full suite (99/99) after the merge.
+
+### Fix 2026-12-02 — Admin approval for new accounts
+
+New accounts no longer sign straight in: a self-registered account is created `pending` and cannot log in ("Your account is pending admin approval") until an admin approves it from the Users page (new green Approve button; approving a non-pending account is refused with the reason). The first account is still admin and active, so there is always someone who can approve, and accounts an admin creates directly from the Users page are active immediately. Self-registration still needs the "Allow registration" setting on; the login window tells a pending user to wait instead of signing them in. Old databases are migrated on launch: `init_db` rebuilds the users table once to add `pending` to the status check, keeping every row. Tests: 105 (new UserApprovalTest + UsersPageApproveTest, incl. the old-database migration).
+
+### Merge 2026-12-02 — Shahzad's login window redesign
+
+Shahzad's own commit `a0a49d4c` ("Refactor login window layout and enhance styling") merged in: fullscreen login window (Escape exits), decorative light-blue canvas background, brand header, centred white card with Sign in / Create account toggle. Note: his push dropped the Dashboard Quick Actions row (New Campaign / Import Contacts / Create Template / Add SMTP Server) — not mentioned in his commit message, and the buttons have no replacement, so they were kept; if the removal was deliberate, say so and they will go.

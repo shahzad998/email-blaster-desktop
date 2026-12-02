@@ -88,6 +88,11 @@ def run_login(root, conn):
                 status.config(text="Registration is closed. Ask an admin to create your account.")
                 return
             ok, msg, user = auth.register(conn, name_var.get(), email, pw)
+            if ok and user and user.get("status") == "pending":
+                # Account created, but it waits for admin approval —
+                # do not sign them in.
+                status.config(text=msg)
+                return
         else:
             ok, msg, user = auth.authenticate(conn, email, pw)
         if not ok:

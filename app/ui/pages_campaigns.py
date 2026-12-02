@@ -70,6 +70,24 @@ class DashboardPage(ttk.Frame):
                            font=("Segoe UI", 20, "bold"))
             lab.pack(anchor="w", pady=(4, 0))
             self.card_labels[key] = lab
+        # Quick Actions BEFORE the expanding lower frame (side
+        # bottom) — anything packed after an expand widget collapses
+        # to 1 px (see make_tree).
+        actions = ttk.Frame(self)
+        actions.pack(side="bottom", fill="x", pady=(12, 0))
+        # Web dashboard.php Quick Actions: New Campaign / Import Contacts /
+        # Create Template / Add SMTP Server (admin only).
+        for label, key in [("New Campaign", "campaigns"),
+                           ("Import Contacts", "contacts"),
+                           ("Create Template", "templates")]:
+            ttk.Button(actions, text=label,
+                       command=lambda page=key: app.show_page(page)).pack(
+                           side="left", fill="x", expand=True, padx=(0, 8))
+        if app.user["role"] == "admin":
+            ttk.Button(actions, text="Add SMTP Server",
+                       command=lambda: app.show_page("smtp")).pack(
+                           side="left", fill="x", expand=True, padx=(0, 8))
+
         lower = ttk.Frame(self)
         lower.pack(fill="both", expand=True)
         # The table gets more width than the chart, so its columns fit
