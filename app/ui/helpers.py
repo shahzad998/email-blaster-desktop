@@ -201,7 +201,15 @@ class FormDialog(tk.Toplevel):
         out = {}
         for key, var in self.vars.items():
             if key.endswith("__widget"):
-                out[key[:-9]] = var.get("1.0", "end-1c")
+                # Text widget holds the real multiline value. "__widget" is
+                # 8 chars — the old code sliced 9 and wrote the value to a
+                # truncated key (e.g. "html_bod"), leaving "html_body" as
+                # the empty StringVar placeholder, so every save failed
+                # validation with "HTML body is required" even though the
+                # user had typed it. Web just reads the textarea value.
+                out[key[: -len("__widget")]] = var.get("1.0", "end-1c")
+            elif f"{key}__widget" in self.vars:
+                continue  # placeholder StringVar for a multiline field
             elif isinstance(var, tk.BooleanVar):
                 out[key] = var.get()
             else:

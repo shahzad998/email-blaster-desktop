@@ -388,5 +388,74 @@ class ContactListFlowTest(unittest.TestCase):
         self.assertEqual(header, "email,first_name,last_name,status,created_at")
 
 
+class FormDialogMultilineTest(unittest.TestCase):
+    """Regression: FormDialog used to save every multiline field as empty.
+
+    The __widget Text value was written to key[:-9] ("html_bod") instead of
+    key[:-8] ("html_body"), so html_body was always "" and every template /
+    campaign save failed with "HTML body is required" even though the user
+    had typed it. Needs a display — run under xvfb-run; skipped otherwise.
+    """
+
+    def test_multiline_html_body_is_saved(self):
+        try:
+            import tkinter as tk
+            from app.ui.helpers import FormDialog
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"tkinter unavailable: {exc}")
+        try:
+            root = tk.Tk()
+        except Exception as exc:  # noqa: BLE001 - no display
+            self.skipTest(f"no display: {exc}")
+        root.withdraw()
+        html = "<h1>Hi {{first_name}}</h1><p>Welcome!</p>"
+        result = {}
+
+        def fill_and_save():
+            # dialog is the only Toplevel; fill its Text widgets, then Save
+            for widget in list(root.winfo_children()):
+                if not isinstance(widget, tk.Toplevel):
+                    continue
+                def walk(w):
+                    try:
+                        if isinstance(w, tk.Text):
+                            w.delete("1.0", "end")
+                            w.insert("1.0", html)
+                        children = w.winfo_children()
+                    except Exception:
+                        return
+                    for child in children:
+                        walk(child)
+                walk(widget)
+                result["done"] = True
+                # click Save, then stop — the dialog is destroyed by Save
+                for frame in list(widget.winfo_children()):
+                    try:
+                        buttons = frame.winfo_children()
+                    except Exception:
+                        continue
+                    for btn in buttons:
+                        try:
+                            if btn.cget("text") == "Save":
+                                btn.invoke()
+                                return
+                        except Exception:
+                            continue
+
+        root.after(300, fill_and_save)
+        dlg = FormDialog(root, "Template", [
+            ("name", "Name", "text", None),
+            ("html_body", "HTML body", "multiline", None),
+            ("plain_text_body", "Plain-text body", "multiline", None)],
+            {"name": "Welcome"})
+        root.destroy()
+        self.assertTrue(result.get("done"))
+        self.assertIsNotNone(dlg.result, "dialog closed without saving")
+        self.assertEqual(dlg.result.get("name"), "Welcome")
+        self.assertEqual(dlg.result.get("html_body"), html)
+        self.assertNotIn("html_bod", dlg.result)
+        self.assertNotIn("plain_text_bod", dlg.result)
+
+
 if __name__ == "__main__":
     unittest.main()
