@@ -89,15 +89,26 @@ def confirm(parent, msg, title="Confirm") -> bool:
 
 
 def make_tree(parent, columns, widths=None):
+    """Treeview with vertical + horizontal scrollbars.
+
+    Pack order matters: the scrollbars are packed BEFORE the tree, and
+    any button bar the page wants below the table must be packed (with
+    side="bottom") BEFORE make_tree is called — a tree packed with
+    expand=True takes all remaining space and anything packed after it
+    collapses to 1 px (this hid every Edit/Delete button row and the
+    whole campaign workspace until 2026-12-02)."""
     tree = ttk.Treeview(parent, columns=[c[0] for c in columns],
                         show="headings", selectmode="extended")
     for key, label in columns:
         tree.heading(key, text=label)
         tree.column(key, width=(widths or {}).get(key, 140), anchor="w")
+    hs = ttk.Scrollbar(parent, orient="horizontal", command=tree.xview)
+    hs.pack(side="bottom", fill="x")
+    tree.configure(xscrollcommand=hs.set)
     vs = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
+    vs.pack(side="right", fill="y")
     tree.configure(yscrollcommand=vs.set)
     tree.pack(side="left", fill="both", expand=True)
-    vs.pack(side="right", fill="y")
     return tree
 
 

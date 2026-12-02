@@ -52,11 +52,13 @@ class ContactsPage(ttk.Frame):
         ttk.Button(bar, text="‹ Prev", command=self._prev_page).pack(side="right", padx=2)
         self.count_label = ttk.Label(self, text="")
         self.count_label.pack(anchor="w", pady=(0, 4))
+        # Edit button BEFORE the tree (side bottom): a tree packed with
+        # expand=True collapses anything packed after it to 1 px.
+        ttk.Button(self, text="Edit selected (double-click also works)", command=self.edit_contact).pack(side="bottom", anchor="e", pady=6)
         self.tree = make_tree(self, [("id", "ID"), ("email", "Email"), ("first", "First name"),
                                      ("last", "Last name"), ("status", "Status")],
                               {"id": 50, "email": 280})
         self.tree.bind("<Double-1>", lambda _e: self.edit_contact())
-        ttk.Button(self, text="Edit selected (double-click also works)", command=self.edit_contact).pack(anchor="e", pady=6)
         self._preview = None
 
     # -- list filter / pagination (web: ?list_id / ?list_name, 25/page) --
@@ -258,6 +260,15 @@ class ContactsPage(ttk.Frame):
             ttk.Label(win, text="Sample of valid rows (first 10): " +
                       ", ".join(r["email"] for r in sample),
                       wraplength=600, justify="left").pack(padx=12, pady=(0, 6))
+        # Button bar + ignore checkbox BEFORE the tree (side bottom):
+        # a tree packed with expand=True collapses anything packed
+        # after it to 1 px (see make_tree). Visual order stays the
+        # same — tree on top, buttons, then the checkbox at the bottom.
+        ignore_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(win, text="Ignore contacts that already exist instead of adding them to the selected list",
+                        variable=ignore_var).pack(side="bottom", anchor="w", padx=12)
+        btns = ttk.Frame(win)
+        btns.pack(side="bottom", fill="x", pady=10)
         tree = make_tree(win, [("row", "Row"), ("email", "Email"), ("issue", "Issue")],
                          {"email": 280, "issue": 220})
         for r in result["invalid"]:
@@ -266,11 +277,8 @@ class ContactsPage(ttk.Frame):
             tree.insert("", "end", values=(r["row"], r["email"], "Duplicate in file"))
         for r in result["duplicate_in_db"]:
             tree.insert("", "end", values=(r["row"], r["email"], "Already in contacts"))
-        btns = ttk.Frame(win)
-        btns.pack(fill="x", pady=10)
-        # Web: "Add new and existing contacts to a list (optional)" +
-        # "+ Create new list…" — existing contacts are added to the list
-        # too, unless "ignore existing" is ticked.
+        # The controls below the table are created here, inside btns,
+        # in the same order as before (btns itself was packed above).
         list_var = tk.StringVar(value="(no list)")
         ttk.Label(btns, text="Add to list:").pack(side="left", padx=4)
         ttk.Combobox(btns, textvariable=list_var, state="readonly",
@@ -281,9 +289,6 @@ class ContactsPage(ttk.Frame):
         new_list_entry = ttk.Entry(btns, textvariable=new_list_var, width=20)
         new_list_entry.pack(side="left", padx=4)
         new_list_entry.insert(0, "New list name…")
-        ignore_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(win, text="Ignore contacts that already exist instead of adding them to the selected list",
-                        variable=ignore_var).pack(anchor="w", padx=12)
 
         def commit():
             list_id, new_list_name, err = self._resolve_list_choice(
@@ -345,20 +350,28 @@ class ContactListsPage(ttk.Frame):
         ttk.Label(top, text="Contact Lists", font=("Segoe UI", 16, "bold")).pack(side="left")
         ttk.Button(top, text="+ New List", style="Accent.TButton", command=self.new_list).pack(side="right")
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right", padx=6)
-        self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("members", "Members"),
+        # Two expanding tables share the page: each lives in its own
+        # frame so the first tree cannot collapse the buttons or the
+        # members table to 1 px (see make_tree). Inside the upper frame
+        # the buttons are packed (side bottom) BEFORE the tree.
+        upper = ttk.Frame(self)
+        upper.pack(fill="both", expand=True)
+        btns = ttk.Frame(upper)
+        btns.pack(side="bottom", fill="x", pady=6)
+        for label, fn in [("Edit", self.edit_list), ("Delete", self.delete_list),
+                          ("Add members", self.add_members), ("Remove selected member", self.remove_member),
+                          ("View in Contacts", self.view_in_contacts)]:
+            ttk.Button(btns, text=label, command=fn).pack(side="left", padx=2)
+        self.tree = make_tree(upper, [("id", "ID"), ("name", "Name"), ("members", "Members"),
                                      ("description", "Description")],
                               {"id": 50, "name": 240, "description": 300})
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._show_members())
         # Web: clicking a list name opens Contacts filtered to that list.
         self.tree.bind("<Double-1>", lambda _e: self.view_in_contacts())
-        btns = ttk.Frame(self)
-        btns.pack(fill="x", pady=6)
-        for label, fn in [("Edit", self.edit_list), ("Delete", self.delete_list),
-                          ("Add members", self.add_members), ("Remove selected member", self.remove_member),
-                          ("View in Contacts", self.view_in_contacts)]:
-            ttk.Button(btns, text=label, command=fn).pack(side="left", padx=2)
-        ttk.Label(self, text="Members of selected list", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(8, 4))
-        self.members_tree = make_tree(self, [("id", "ID"), ("email", "Email"), ("name", "Name"),
+        lower = ttk.Frame(self)
+        lower.pack(fill="both", expand=True)
+        ttk.Label(lower, text="Members of selected list", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(8, 4))
+        self.members_tree = make_tree(lower, [("id", "ID"), ("email", "Email"), ("name", "Name"),
                                              ("status", "Status")], {"email": 280})
 
     def refresh(self):
@@ -432,16 +445,17 @@ class ContactListsPage(ttk.Frame):
         contacts = svc.list_contacts(self.app.conn, self.app.user["id"], limit=100000)
         win = tk.Toplevel(self)
         win.title("Add members — pick contacts (Ctrl+click for several)")
-        tree = make_tree(win, [("id", "ID"), ("email", "Email"), ("status", "Status")], {"email": 300})
-        for c in contacts:
-            tree.insert("", "end", values=(c["id"], c["email"], c["status"]))
+        # "Add selected" BEFORE the tree (side bottom) — see make_tree.
         def commit():
             ids = selected_ids(tree)
             ok, msg, _n = svc.add_members(self.app.conn, self.app.user["id"], lid, ids)
             (info if ok else error)(win, msg)
             win.destroy()
             self.refresh()
-        ttk.Button(win, text="Add selected", style="Accent.TButton", command=commit).pack(pady=8)
+        ttk.Button(win, text="Add selected", style="Accent.TButton", command=commit).pack(side="bottom", pady=8)
+        tree = make_tree(win, [("id", "ID"), ("email", "Email"), ("status", "Status")], {"email": 300})
+        for c in contacts:
+            tree.insert("", "end", values=(c["id"], c["email"], c["status"]))
 
     def remove_member(self):
         lid = self._selected_list()
@@ -467,13 +481,14 @@ class TemplatesPage(ttk.Frame):
         ttk.Label(top, text="Email Templates", font=("Segoe UI", 16, "bold")).pack(side="left")
         ttk.Button(top, text="+ New Template", style="Accent.TButton", command=self.new_template).pack(side="right")
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right", padx=6)
-        self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("subject", "Subject")],
-                              {"id": 50, "name": 240, "subject": 320})
+        # Buttons BEFORE the tree (side bottom) — see ContactsPage.
         btns = ttk.Frame(self)
-        btns.pack(fill="x", pady=6)
+        btns.pack(side="bottom", fill="x", pady=6)
         for label, fn in [("Edit", self.edit_template), ("Duplicate", self.duplicate),
                           ("Preview personalisation", self.preview), ("Delete", self.delete_template)]:
             ttk.Button(btns, text=label, command=fn).pack(side="left", padx=2)
+        self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("subject", "Subject")],
+                              {"id": 50, "name": 240, "subject": 320})
 
     def refresh(self):
         clear_tree(self.tree)

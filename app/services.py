@@ -91,9 +91,9 @@ def analytics_summary(conn, user_id: int) -> dict:
     """Local analytics (web Phase 8 webhooks not built; counts come from
     campaign_recipients / email_jobs, i.e. real local data only)."""
     r = conn.execute(
-        "SELECT status, COUNT(*) n FROM campaign_recipients cr"
+        "SELECT cr.status, COUNT(*) n FROM campaign_recipients cr"
         " JOIN campaigns c ON c.id=cr.campaign_id WHERE c.user_id=?"
-        " GROUP BY status", (user_id,)).fetchall()
+        " GROUP BY cr.status", (user_id,)).fetchall()
     by_status = {row[0]: row[1] for row in r}
     total = sum(by_status.values())
     per_campaign = _rows(conn,

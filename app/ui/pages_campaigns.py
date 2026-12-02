@@ -55,6 +55,24 @@ class DashboardPage(ttk.Frame):
                            font=("Segoe UI", 23, "bold"))
             lab.pack(anchor="w", pady=(6, 0))
             self.card_labels[key] = lab
+        # Quick Actions BEFORE the expanding lower frame (side
+        # bottom) — anything packed after an expand widget collapses
+        # to 1 px (see make_tree).
+        actions = ttk.Frame(self)
+        actions.pack(side="bottom", fill="x", pady=(16, 0))
+        # Web dashboard.php Quick Actions: New Campaign / Import Contacts /
+        # Create Template / Add SMTP Server (admin only).
+        for label, key in [("New Campaign", "campaigns"),
+                           ("Import Contacts", "contacts"),
+                           ("Create Template", "templates")]:
+            ttk.Button(actions, text=label,
+                       command=lambda page=key: app.show_page(page)).pack(
+                           side="left", fill="x", expand=True, padx=(0, 8))
+        if app.user["role"] == "admin":
+            ttk.Button(actions, text="Add SMTP Server",
+                       command=lambda: app.show_page("smtp")).pack(
+                           side="left", fill="x", expand=True, padx=(0, 8))
+
         lower = ttk.Frame(self)
         lower.pack(fill="both", expand=True)
         lower.columnconfigure(0, weight=1)
@@ -84,28 +102,10 @@ class DashboardPage(ttk.Frame):
             ("failed", "Failed"), ("created", "Created")],
             {"name": 140, "status": 82, "recipients": 82, "sent": 56,
              "failed": 56, "created": 110})
-        self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 12))
-        scroll = ttk.Scrollbar(table_panel, orient="horizontal", command=self.tree.xview)
-        scroll.pack(fill="x", padx=10, pady=(0, 10))
-        self.tree.configure(xscrollcommand=scroll.set)
         # Web dashboard recent list links through to the campaign.
         self._recent_ids: list[int] = []
         self.tree.bind("<Double-Button-1>", self._open_campaign)
 
-        actions = ttk.Frame(self)
-        actions.pack(fill="x", pady=(16, 0))
-        # Web dashboard.php Quick Actions: New Campaign / Import Contacts /
-        # Create Template / Add SMTP Server (admin only).
-        for label, key in [("New Campaign", "campaigns"),
-                           ("Import Contacts", "contacts"),
-                           ("Create Template", "templates")]:
-            ttk.Button(actions, text=label,
-                       command=lambda page=key: app.show_page(page)).pack(
-                           side="left", fill="x", expand=True, padx=(0, 8))
-        if app.user["role"] == "admin":
-            ttk.Button(actions, text="Add SMTP Server",
-                       command=lambda: app.show_page("smtp")).pack(
-                           side="left", fill="x", expand=True, padx=(0, 8))
 
     def refresh(self):
         s = svc.dashboard_summary(self.app.conn, self.app.user["id"])
@@ -185,16 +185,11 @@ class CampaignsPage(ttk.Frame):
         self.page_label.pack(side="right", padx=6)
         ttk.Button(top, text="Next ▶", command=self._next_page).pack(side="right", padx=2)
         ttk.Button(top, text="◀ Prev", command=self._prev_page).pack(side="right", padx=2)
-        self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("status", "Status"),
-                                     ("subject", "Subject"), ("sent", "Sent"),
-                                     ("failed", "Failed"), ("total", "Recipients"),
-                                     ("created", "Created")],
-                              {"id": 50, "name": 220, "status": 100, "subject": 260,
-                               "created": 110})
-        self.tree.bind("<<TreeviewSelect>>", self._on_select)
-        # workspace / detail
+        # workspace / detail — created and packed BEFORE the tree
+        # (side bottom) so the expanding tree cannot collapse it to
+        # 1 px (see make_tree); visually it still sits below the table.
         det = ttk.LabelFrame(self, text="Campaign workspace", padding=10)
-        det.pack(fill="both", expand=True, pady=8)
+        det.pack(side="bottom", fill="x", pady=8)
         self.detail = ttk.Label(det, text="Select a campaign to see its workspace, recipients and lifecycle controls.",
                                 wraplength=800, justify="left")
         self.detail.pack(anchor="w")
@@ -214,21 +209,36 @@ class CampaignsPage(ttk.Frame):
         self.start_btn.pack_forget()
         btns = ttk.Frame(det)
         btns.pack(fill="x", pady=(10, 0))
+        btns2 = ttk.Frame(det)
+        btns2.pack(fill="x", pady=(4, 0))
         self._action_buttons = {}
-        for label, fn in [("Edit", self.edit_campaign), ("Preview HTML", self.preview_html),
-                          ("Test Send", self.test_send),
-                          ("Pause", self.do_pause),
-                          ("Resume", self.do_resume), ("Cancel", self.do_cancel),
-                          ("Retry Failed", self.do_retry), ("Restart as Draft", self.do_restart),
-                          ("Recipients", self.show_recipients), ("Attachments", self.manage_attachments),
-                          ("Save as Template", self.save_as_template),
-                          ("Delete", self.delete_campaign),
-                          ("Delete selected", self.delete_selected)]:
-            btn = ttk.Button(btns, text=label, command=fn)
-            btn.pack(side="left", padx=2)
-            self._action_buttons[label] = btn
+        # Two rows: all 13 lifecycle buttons in one row overflow the
+        # window and the last ones collapse to 1 px, so the row is
+        # split (row 1: lifecycle, row 2: content / management).
+        for row, labels in (
+                (btns, [("Edit", self.edit_campaign), ("Preview HTML", self.preview_html),
+                        ("Test Send", self.test_send),
+                        ("Pause", self.do_pause),
+                        ("Resume", self.do_resume), ("Cancel", self.do_cancel),
+                        ("Retry Failed", self.do_retry), ("Restart as Draft", self.do_restart)]),
+                (btns2, [("Recipients", self.show_recipients), ("Attachments", self.manage_attachments),
+                         ("Save as Template", self.save_as_template),
+                         ("Delete", self.delete_campaign),
+                         ("Delete selected", self.delete_selected)])):
+            for label, fn in labels:
+                btn = ttk.Button(row, text=label, command=fn)
+                btn.pack(side="left", padx=2)
+                self._action_buttons[label] = btn
         self._poll_after = None
         self.after(4000, self._poll_progress)
+
+        self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("status", "Status"),
+                                     ("subject", "Subject"), ("sent", "Sent"),
+                                     ("failed", "Failed"), ("total", "Recipients"),
+                                     ("created", "Created")],
+                              {"id": 50, "name": 220, "status": 100, "subject": 260,
+                               "created": 110})
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
 
     def _poll_progress(self):
         """Web refreshProgress polls stats every 4 s while a started
@@ -641,12 +651,12 @@ class CampaignsPage(ttk.Frame):
         ttk.Entry(bar, textvariable=search_var, width=30).pack(side="left", padx=6)
         ttk.Button(bar, text="Search", command=lambda: reload(1)).pack(side="left")
         ttk.Button(bar, text="Clear", command=lambda: (search_var.set(""), reload(1))).pack(side="left", padx=4)
-        tree = make_tree(win, [("queue", "Queue #"), ("email", "Email"), ("status", "Status"),
-                               ("content", "Content"), ("error", "Error")],
-                         {"email": 240, "error": 260})
+        # Pagination + action buttons BEFORE the tree (side
+        # bottom) — a tree packed with expand=True collapses
+        # anything packed after it to 1 px (see make_tree).
         shown = {"items": []}
         nav = ttk.Frame(win)
-        nav.pack(fill="x", padx=8, pady=6)
+        nav.pack(side="bottom", fill="x", padx=8, pady=6)
         nav_label = ttk.Label(nav, text="")
         nav_label.pack(side="left")
         ttk.Button(nav, text="Previous",
@@ -767,11 +777,15 @@ class CampaignsPage(ttk.Frame):
             self.refresh()
 
         btns = ttk.Frame(win)
-        btns.pack(fill="x", pady=6)
+        btns.pack(side="bottom", fill="x", pady=6)
         ttk.Button(btns, text="Edit recipient email (paused campaigns only)",
                    command=edit_recipient).pack(side="left", padx=4)
         ttk.Button(btns, text="Clear override", command=clear_override).pack(side="left", padx=4)
         ttk.Button(btns, text="Refresh", command=lambda: reload(page["n"])).pack(side="left", padx=4)
+
+        tree = make_tree(win, [("queue", "Queue #"), ("email", "Email"), ("status", "Status"),
+                               ("content", "Content"), ("error", "Error")],
+                         {"email": 240, "error": 260})
 
     def manage_attachments(self):
         c = self._campaign()
@@ -779,11 +793,11 @@ class CampaignsPage(ttk.Frame):
             return
         win = tk.Toplevel(self)
         win.title(f"Attachments — {c['name']}")
-        tree = make_tree(win, [("id", "ID"), ("file", "File"), ("size", "Size"), ("mime", "Type")],
-                         {"file": 300})
+        # Total + buttons BEFORE the tree (side bottom) — see
+        # make_tree.
         # Web: 4 MB per file, 7 MB total; sizes shown in KB.
         total_label = ttk.Label(win, text="")
-        total_label.pack(fill="x", padx=8, pady=(4, 0))
+        total_label.pack(side="bottom", fill="x", padx=8, pady=(4, 0))
         def reload():
             clear_tree(tree)
             items = svc.list_attachments(self.app.conn, self.app.user["id"], c["id"])
@@ -799,7 +813,7 @@ class CampaignsPage(ttk.Frame):
                      "Max 4 MB per file (PDF, Word, Excel, CSV, TXT, images, ZIP)")
         reload()
         btns = ttk.Frame(win)
-        btns.pack(fill="x", pady=6)
+        btns.pack(side="bottom", fill="x", pady=6)
         def add():
             path = filedialog.askopenfilename(title="Choose attachment (max 4 MB: PDF, Word, Excel, CSV, TXT, images, ZIP)")
             if not path:
@@ -819,3 +833,6 @@ class CampaignsPage(ttk.Frame):
             reload()
         ttk.Button(btns, text="Add file", command=add).pack(side="left", padx=4)
         ttk.Button(btns, text="Delete selected", command=delete).pack(side="left", padx=4)
+
+        tree = make_tree(win, [("id", "ID"), ("file", "File"), ("size", "Size"), ("mime", "Type")],
+                         {"file": 300})

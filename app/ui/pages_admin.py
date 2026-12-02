@@ -51,16 +51,18 @@ class SmtpServersPage(ttk.Frame):
         ttk.Button(top, text="Import CSV", command=self.import_csv).pack(side="right", padx=2)
         ttk.Button(top, text="+ Add Server", style="Accent.TButton", command=self.add_server).pack(side="right", padx=2)
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right", padx=2)
+        # Buttons BEFORE the tree (side bottom): a tree packed with
+        # expand=True collapses anything packed after it to 1 px.
+        btns = ttk.Frame(self)
+        btns.pack(side="bottom", fill="x", pady=6)
+        for label, fn in [("Edit", self.edit_server), ("Test connection", self.test_server),
+                          ("Reactivate", self.reactivate), ("Delete", self.delete_server)]:
+            ttk.Button(btns, text=label, command=fn).pack(side="left", padx=2)
         self.tree = make_tree(self, [("id", "ID"), ("label", "Label"), ("host", "Host"),
                                      ("port", "Port"), ("enc", "Encryption"),
                                      ("from", "From email"), ("status", "Status"),
                                      ("sent", "Sent"), ("fails", "Failures")],
                               {"label": 160, "host": 200, "from": 220})
-        btns = ttk.Frame(self)
-        btns.pack(fill="x", pady=6)
-        for label, fn in [("Edit", self.edit_server), ("Test connection", self.test_server),
-                          ("Reactivate", self.reactivate), ("Delete", self.delete_server)]:
-            ttk.Button(btns, text=label, command=fn).pack(side="left", padx=2)
 
     def refresh(self):
         clear_tree(self.tree)
@@ -148,18 +150,19 @@ class SmtpBackupPage(ttk.Frame):
                        command=self.import_csv_as_contributors).pack(side="right", padx=2)
         ttk.Button(top, text="+ Submit Server", style="Accent.TButton", command=self.submit).pack(side="right", padx=2)
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right", padx=2)
-        self.tree = make_tree(self, [("id", "ID"), ("label", "Label"), ("host", "Host"),
-                                     ("user", "Username"), ("contributor", "Contributor"),
-                                     ("status", "Status")],
-                              {"label": 160, "host": 200, "contributor": 160})
+        # Buttons BEFORE the tree (side bottom) — see SmtpServersPage.
         btns = ttk.Frame(self)
-        btns.pack(fill="x", pady=6)
+        btns.pack(side="bottom", fill="x", pady=6)
         for label, fn in [("Edit", self.edit_backup),
                           ("Reveal password (admin)", self.reveal),
                           ("Add to pool", self.add_to_pool),
                           ("Add selected to pool", self.bulk_add_to_pool),
                           ("Delete", self.delete)]:
             ttk.Button(btns, text=label, command=fn).pack(side="left", padx=2)
+        self.tree = make_tree(self, [("id", "ID"), ("label", "Label"), ("host", "Host"),
+                                     ("user", "Username"), ("contributor", "Contributor"),
+                                     ("status", "Status")],
+                              {"label": 160, "host": 200, "contributor": 160})
 
     def refresh(self):
         self.count_label.config(
@@ -277,15 +280,16 @@ class UsersPage(ttk.Frame):
         ttk.Label(top, text="Users (admin only)", font=("Segoe UI", 16, "bold")).pack(side="left")
         ttk.Button(top, text="+ Create User", style="Accent.TButton", command=self.create_user).pack(side="right")
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right", padx=6)
-        self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("email", "Email"),
-                                     ("role", "Role"), ("smtp", "Can manage SMTP"),
-                                     ("status", "Status"), ("joined", "Joined")], {"email": 260})
+        # Buttons BEFORE the tree (side bottom) — see SmtpServersPage.
         btns = ttk.Frame(self)
-        btns.pack(fill="x", pady=6)
+        btns.pack(side="bottom", fill="x", pady=6)
         ttk.Button(btns, text="Edit", command=self.edit_user).pack(side="left", padx=2)
         ttk.Button(btns, text="Delete", command=self.delete_user).pack(side="left", padx=2)
         ttk.Button(btns, text="Toggle SMTP permission", command=self.toggle_smtp).pack(side="left", padx=2)
         ttk.Button(btns, text="Set status…", command=self.set_status).pack(side="left", padx=2)
+        self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("email", "Email"),
+                                     ("role", "Role"), ("smtp", "Can manage SMTP"),
+                                     ("status", "Status"), ("joined", "Joined")], {"email": 260})
 
     def refresh(self):
         clear_tree(self.tree)
@@ -486,11 +490,12 @@ class AnalyticsPage(ttk.Frame):
                              "messages accepted by the SMTP server.", wraplength=750, justify="left").pack(anchor="w", pady=(0, 12))
         self.summary = ttk.Label(self, text="", justify="left")
         self.summary.pack(anchor="w")
+        # Refresh BEFORE the tree (side bottom) — see SmtpServersPage.
+        ttk.Button(self, text="Refresh", command=self.refresh).pack(side="bottom", anchor="e", pady=6)
         self.tree = make_tree(self, [("id", "ID"), ("name", "Campaign"), ("status", "Status"),
                                      ("total", "Recipients"), ("sent", "Sent"),
                                      ("failed", "Failed"), ("bounced", "Bounced")],
                               {"name": 260})
-        ttk.Button(self, text="Refresh", command=self.refresh).pack(anchor="e", pady=6)
 
     def refresh(self):
         s = svc.analytics_summary(self.app.conn, self.app.user["id"])

@@ -1097,6 +1097,42 @@ class AuditRound2Test(unittest.TestCase):
         self.assertTrue(ok, msg)
 
 
+class AnalyticsTest(unittest.TestCase):
+    """Analytics page must open: analytics_summary joins
+    campaign_recipients and campaigns, both of which have a status
+    column — an unqualified `status` crashes the page on open."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_analytics_summary_counts_by_recipient_status(self):
+        ok, msg, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "C", "subject": "Hi", "sender_name": "A",
+            "html_body": "<p>x</p>"})
+        self.assertTrue(ok, msg)
+        for status in ("sent", "failed", "pending"):
+            self.conn.execute(
+                "INSERT INTO campaign_recipients"
+                " (campaign_id, contact_id, email_snapshot, status)"
+                " VALUES (?,?,?,?)", (cid, None, f"{status}@example.com", status))
+        self.conn.commit()
+        s = svc.analytics_summary(self.conn, self.uid)
+        self.assertEqual(s["total"], 3)
+        self.assertEqual(s["sent"], 1)
+        self.assertEqual(s["failed"], 1)
+        self.assertEqual(s["pending"], 1)
+        self.assertEqual(len(s["per_campaign"]), 1)
+
+
 class CampaignRound3Test(unittest.TestCase):
     """Round 3 — auto-pick SMTP pool, per-server pacing reservation,
     pause/resume/cancel/retry lifecycle, start blocks, test-send empty
@@ -1435,6 +1471,68 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertEqual(len(page2), 1)
         self.assertEqual({c["id"] for c in svc.list_campaigns(self.conn, self.uid)},
                          set(ids))
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class PageLayoutTest(unittest.TestCase):
+    """Layout regression: a tree packed with expand=True collapses
+    every button bar / workspace packed after it to 1 px, so the
+    Edit/Delete buttons and the whole campaign workspace were
+    invisible (SMTP Servers screenshot, 2026-12-02). Every page must
+    show all of its buttons and workspace frames at full height."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        svc.create_smtp_server(self.conn, self.user, {
+            "label": "S1", "host": "smtp.gmail.com", "port": 587,
+            "encryption": "tls", "username": "a@gmail.com",
+            "password": "x", "from_email": "a@gmail.com",
+            "from_name": "A"})
+        from app.ui.app import App
+        self.root = tk.Tk()
+        self.root.geometry("1240x800")
+        self.app = App(self.root, self.conn, self.user)
+        self.root.update_idletasks()
+        self.root.update()
+
+    def tearDown(self):
+        try:
+            self.app.worker.stop()
+        except Exception:
+            pass
+        self.root.destroy()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_no_button_or_workspace_is_collapsed_on_any_page(self):
+        def walk(w):
+            yield w
+            for ch in w.winfo_children():
+                yield from walk(ch)
+
+        for key in ("dashboard", "campaigns", "contacts", "lists",
+                    "templates", "analytics", "smtp_backup", "smtp",
+                    "users", "settings", "status"):
+            self.app.show_page(key)
+            self.root.update_idletasks()
+            self.root.update()
+            collapsed = []
+            for w in walk(self.app.pages[key]):
+                # pack_forget()n widgets (e.g. Start Campaign, shown
+                # only for a selected draft) are not mapped by design
+                # and do not count as collapsed.
+                if w.winfo_class() in ("TButton", "TLabelframe") \
+                        and w.winfo_ismapped() and w.winfo_height() < 20:
+                    try:
+                        label = w.cget("text")
+                    except Exception:
+                        label = "?"
+                    collapsed.append(f"{w.winfo_class()} '{label}'")
+            self.assertEqual(collapsed, [], f"page {key} has collapsed widgets")
 
 
 @unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")

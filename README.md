@@ -405,3 +405,7 @@ app/
     pages_admin.py       # SMTP Servers + SMTP Backup + Users + Settings + Analytics + Status
 tests/smoke_test.py      # headless unittest suite (mock SMTP, no real email)
 ```
+
+### Fix 2026-12-02 — hidden button rows (layout bug) + Analytics crash
+
+Shahzad's screenshot showed the SMTP Servers page with NO Edit/Delete buttons at all — and he was right. Root cause: a Tk packer trap. `make_tree` packs the table with `expand=True`, which takes all remaining window space, so every button bar and workspace packed *after* a table collapsed to 1 px tall and became invisible. That hid the Edit/Test/Reactivate/Delete row on SMTP Servers, Backup and Users, the Edit row on Contacts/Lists/Templates, the whole Campaign workspace (Start/Pause/Resume/Cancel/…), the recipient-queue and attachment buttons, the import-preview controls, and the Dashboard Quick Actions. The fix: every button bar and workspace is now packed (side bottom) *before* its table, so it stays visible at the bottom while the table fills the rest; `make_tree` also gained a horizontal scrollbar (wide tables used to cut off columns with no way to scroll). The 13 campaign-workspace buttons were also split into two rows — in one row the last four overflowed the window and collapsed. A permanent `PageLayoutTest` now opens every page and fails if any button or workspace is shorter than 20 px. Found while testing this: the Analytics page crashed on open (`ambiguous column name: status` — both joined tables have one); fixed by qualifying it as `cr.status`. Tests: 82.
