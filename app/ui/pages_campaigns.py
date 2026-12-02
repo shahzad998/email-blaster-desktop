@@ -157,7 +157,9 @@ class CampaignsPage(ttk.Frame):
                           ("Resume", self.do_resume), ("Cancel", self.do_cancel),
                           ("Retry Failed", self.do_retry), ("Restart as Draft", self.do_restart),
                           ("Recipients", self.show_recipients), ("Attachments", self.manage_attachments),
-                          ("Delete", self.delete_campaign)]:
+                          ("Save as Template", self.save_as_template),
+                          ("Delete", self.delete_campaign),
+                          ("Delete selected", self.delete_selected)]:
             ttk.Button(btns, text=label, command=fn).pack(side="left", padx=2)
 
     # -- helpers ------------------------------------------------------------
@@ -202,6 +204,11 @@ class CampaignsPage(ttk.Frame):
         list_names = ["(none)"] + [f"{l['id']}: {l['name']}" for l in lists]
         templates = svc.list_templates(self.app.conn, self.app.user["id"])
         tpl_names = ["(none)"] + [f"{t['id']}: {t['name']}" for t in templates]
+        # Web: Preferred SMTP Server dropdown (active servers only);
+        # "(pool default)" lets the rotating pool choose.
+        servers = [s for s in svc.list_smtp_servers(self.app.conn, self.app.user)
+                   if s["status"] == "active"]
+        server_names = ["(pool default)"] + [f"{s['id']}: {s['label']} ({s['host']})" for s in servers]
         initial = dict(initial or {})
         if initial.get("contact_list_id"):
             initial["list"] = f"{initial['contact_list_id']}: " + next(
@@ -209,12 +216,16 @@ class CampaignsPage(ttk.Frame):
         else:
             initial["list"] = "(none)"
         initial["template"] = "(none)"
+        initial["smtp_server"] = (f"{initial['smtp_server_id']}: " + next(
+            (f"{s['label']} ({s['host']})" for s in servers if s["id"] == initial["smtp_server_id"]), "")
+            if initial.get("smtp_server_id") else "(pool default)")
         dlg = FormDialog(self, "Campaign", [
             ("name", "Name", "text", None),
             ("subject", "Subject (supports {{first_name}} {{last_name}} {{email}})", "text", None),
             ("sender_name", "Sender name", "text", None),
             ("sender_email", "Sender email", "text", None),
             ("list", "Recipient list", "combo", list_names),
+            ("smtp_server", "Preferred SMTP server", "combo", server_names),
             ("template", "Load from template (optional)", "combo", tpl_names),
             ("send_interval_seconds", "Send interval (seconds, per-SMTP pacing)", "text", None),
             ("batch_size", "Batch size", "text", None),
@@ -231,6 +242,8 @@ class CampaignsPage(ttk.Frame):
                 "batch_size": r["batch_size"] or "25"}
         if r["list"] != "(none)":
             data["contact_list_id"] = int(r["list"].split(":", 1)[0])
+        if r.get("smtp_server") and r["smtp_server"] != "(pool default)":
+            data["smtp_server_id"] = int(r["smtp_server"].split(":", 1)[0])
         if r["template"] != "(none)":
             tid = int(r["template"].split(":", 1)[0])
             t = next((x for x in templates if x["id"] == tid), None)
@@ -264,12 +277,37 @@ class CampaignsPage(ttk.Frame):
         c = self._campaign()
         if not c:
             return
-        if not confirm(self, f"Delete draft campaign '{c['name']}'?"):
+        if not confirm(self, f"Delete campaign '{c['name']}'? (Draft, paused or ended campaigns only.)"):
             return
         ok, msg = svc.delete_campaign(self.app.conn, self.app.user["id"], c["id"])
         (info if ok else error)(self, msg)
         self.selected_id = None
         self.refresh()
+
+    def delete_selected(self):
+        """Web: POST /api/campaigns/delete.php with ids[] — deletes what
+        it can, skips active/in-flight campaigns."""
+        ids = selected_ids(self.tree)
+        if not ids:
+            warn(self, "Select at least one campaign.")
+            return
+        if not confirm(self, f"Delete {len(ids)} campaign(s)? Active campaigns will be skipped."):
+            return
+        deleted, skipped = svc.delete_many_campaigns(self.app.conn, self.app.user["id"], ids)
+        info(self, f"Deleted {deleted} campaign(s); {skipped} active, in-flight, or unavailable campaign(s) were skipped.")
+        self.selected_id = None
+        self.refresh()
+
+    def save_as_template(self):
+        """Web: Save as Template button in the workspace — the campaign's
+        subject + bodies become a reusable template."""
+        c = self._campaign()
+        if not c:
+            return
+        ok, msg, _ = svc.create_template(self.app.conn, self.app.user["id"],
+                                         c["name"], c["subject"], c["html_body"],
+                                         c.get("plain_text_body"))
+        (info if ok else error)(self, msg)
 
     def _lifecycle(self, fn, label):
         c = self._campaign()
@@ -322,17 +360,73 @@ class CampaignsPage(ttk.Frame):
         c = self._campaign()
         if not c:
             return
-        rows = svc.campaign_recipients(self.app.conn, self.app.user["id"], c["id"])
         win = tk.Toplevel(self)
         win.title(f"Recipients — {c['name']}")
+        search_var = tk.StringVar()
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=8, pady=6)
+        ttk.Label(bar, text="Search:").pack(side="left")
+        ttk.Entry(bar, textvariable=search_var, width=30).pack(side="left", padx=6)
+        ttk.Button(bar, text="Search", command=lambda: reload()).pack(side="left")
         tree = make_tree(win, [("id", "ID"), ("email", "Email"), ("name", "Name"),
-                               ("status", "Status"), ("error", "Error")],
-                         {"email": 260, "error": 300})
-        if not rows:
-            tree.insert("", "end", values=("", "No recipients yet — they are snapshotted when the campaign starts.", "", "", ""))
-        for r in rows:
-            tree.insert("", "end", values=(r["id"], r["email_snapshot"], r["name_snapshot"] or "",
-                                           r["status"], (r["error_message"] or "")[:120]))
+                               ("status", "Status"), ("override", "Custom content?"),
+                               ("error", "Error")],
+                         {"email": 240, "error": 260})
+
+        def reload():
+            clear_tree(tree)
+            rows = svc.campaign_recipients(self.app.conn, self.app.user["id"], c["id"],
+                                           search_var.get().strip())
+            if not rows:
+                tree.insert("", "end", values=("", "No recipients yet — they are snapshotted when the campaign starts.", "", "", "", ""))
+                return
+            for r in rows:
+                tree.insert("", "end", values=(r["id"], r["email_snapshot"], r["name_snapshot"] or "",
+                                               r["status"],
+                                               "yes" if (r.get("subject_override") or r.get("html_body_override")) else "no",
+                                               (r["error_message"] or "")[:120]))
+        reload()
+
+        def edit_recipient():
+            """Web: per-recipient override editor — only on a PAUSED
+            campaign, only for a still-pending recipient."""
+            ids = selected_ids(tree)
+            if not ids:
+                warn(win, "Select a recipient first.")
+                return
+            camp = svc.get_campaign(self.app.conn, self.app.user["id"], c["id"])
+            if camp["status"] != "paused":
+                error(win, "Pause the campaign before editing an individual email.")
+                return
+            recip = next((r for r in svc.campaign_recipients(
+                self.app.conn, self.app.user["id"], c["id"]) if r["id"] == ids[0]), None)
+            if not recip or recip["status"] != "pending":
+                error(win, "This email is no longer pending. Refresh the queue and try again.")
+                return
+            dlg = FormDialog(win, f"Custom email — {recip['email_snapshot']}", [
+                ("subject_override", "Custom subject (leave blank to use the campaign subject)", "text", None),
+                ("html_body_override", "Custom HTML body (leave blank to use the campaign body)", "multiline", None),
+                ("plain_text_body_override", "Custom plain-text body (leave blank to use the campaign body)", "multiline", None)],
+                {"subject_override": recip.get("subject_override") or "",
+                 "html_body_override": recip.get("html_body_override") or "",
+                 "plain_text_body_override": recip.get("plain_text_body_override") or ""},
+                self.app.pal)
+            if not dlg.result:
+                return
+            ok, msg = svc.update_recipient_override(
+                self.app.conn, self.app.user["id"], c["id"], recip["id"],
+                subject_override=dlg.result["subject_override"].strip() or None,
+                html_body_override=dlg.result["html_body_override"].strip() or None,
+                plain_text_body_override=dlg.result["plain_text_body_override"].strip() or None)
+            (info if ok else error)(win, msg)
+            reload()
+            self.refresh()
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", pady=6)
+        ttk.Button(btns, text="Edit recipient email (paused campaigns only)",
+                   command=edit_recipient).pack(side="left", padx=4)
+        ttk.Button(btns, text="Refresh", command=reload).pack(side="left", padx=4)
 
     def manage_attachments(self):
         c = self._campaign()

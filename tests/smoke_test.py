@@ -195,5 +195,198 @@ class SmokeTest(unittest.TestCase):
         self.assertFalse(ok)
 
 
+class ContactListFlowTest(unittest.TestCase):
+    """Regression tests for the contact -> list flow (web contacts.js +
+    ContactController::create + CsvImportService::commit) and the
+    campaign/SMTP gaps fixed in the same pass."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_create_contact_with_list(self):
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "Launch")
+        self.assertTrue(ok)
+        ok, msg, cid = svc.create_contact(self.conn, self.uid, "ali@example.com",
+                                          "Ali", "Khan", list_id=lid)
+        self.assertTrue(ok, msg)
+        _lst, members = svc.list_members(self.conn, self.uid, lid)
+        self.assertEqual([m["email"] for m in members], ["ali@example.com"])
+        self.assertEqual(svc.list_contact_lists(self.conn, self.uid)[0]["member_count"], 1)
+
+    def test_existing_contact_added_to_list_not_an_error(self):
+        ok, _, lid1 = svc.create_contact_list(self.conn, self.uid, "List One")
+        ok, _, lid2 = svc.create_contact_list(self.conn, self.uid, "List Two")
+        ok, _, cid = svc.create_contact(self.conn, self.uid, "ali@example.com", "Ali", "Khan")
+        self.assertTrue(ok)
+        # same email + a list -> added to that list (web already_exists)
+        ok, msg, cid2 = svc.create_contact(self.conn, self.uid, "ali@example.com",
+                                           "Ali", "Khan", list_id=lid1)
+        self.assertTrue(ok, msg)
+        self.assertEqual(cid2, cid)
+        _lst, members = svc.list_members(self.conn, self.uid, lid1)
+        self.assertEqual(len(members), 1)
+        # same email + a second list -> also added there
+        ok, _, _ = svc.create_contact(self.conn, self.uid, "ali@example.com",
+                                      "Ali", "Khan", list_id=lid2)
+        self.assertTrue(ok)
+        # duplicate with NO list is still an error
+        ok, _, _ = svc.create_contact(self.conn, self.uid, "ali@example.com")
+        self.assertFalse(ok)
+
+    def test_create_contact_with_new_list_name(self):
+        ok, msg, cid = svc.create_contact(self.conn, self.uid, "ali@example.com",
+                                          "Ali", "Khan", new_list_name="Fresh List")
+        self.assertTrue(ok, msg)
+        lists = svc.list_contact_lists(self.conn, self.uid)
+        self.assertEqual([l["name"] for l in lists], ["Fresh List"])
+        _lst, members = svc.list_members(self.conn, self.uid, lists[0]["id"])
+        self.assertEqual(len(members), 1)
+        # a list with that name already exists -> error, no contact created
+        ok, _, _ = svc.create_contact(self.conn, self.uid, "bob@example.com",
+                                      "Bob", "X", new_list_name="Fresh List")
+        self.assertFalse(ok)
+        self.assertEqual(len(svc.list_contacts(self.conn, self.uid)), 1)
+
+    def test_suppressed_contact_created_unsubscribed(self):
+        self.conn.execute("INSERT INTO unsubscribe_list (user_id, email, source)"
+                          " VALUES (?,?, 'manual')", (self.uid, "gone@example.com"))
+        self.conn.commit()
+        ok, _, cid = svc.create_contact(self.conn, self.uid, "gone@example.com", "Gone", "X")
+        self.assertTrue(ok)
+        contact = svc.list_contacts(self.conn, self.uid)[0]
+        self.assertEqual(contact["status"], "unsubscribed")
+
+    def test_update_contact_email_is_not_editable(self):
+        ok, _, cid = svc.create_contact(self.conn, self.uid, "ali@example.com", "Ali", "Khan")
+        ok, msg = svc.update_contact(self.conn, self.uid, cid, email="new@example.com",
+                                     first_name="Alicia", status="subscribed")
+        self.assertTrue(ok, msg)
+        contact = svc.list_contacts(self.conn, self.uid)[0]
+        self.assertEqual(contact["email"], "ali@example.com")
+        self.assertEqual(contact["first_name"], "Alicia")
+
+    def test_csv_import_adds_existing_contacts_to_list(self):
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "Imported")
+        ok, _, _ = svc.create_contact(self.conn, self.uid, "old@example.com", "Old", "X")
+        csv_path = os.path.join(self.tmp.name, "c.csv")
+        with open(csv_path, "w") as f:
+            f.write("email,first_name,last_name\n"
+                    "new@example.com,New,User\n"
+                    "old@example.com,Old,Dup\n")
+        result = analyze_csv(csv_path, self.uid, self.conn)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["duplicate_in_db_count"], 1)
+        self.assertEqual(result["duplicate_in_db"][0]["contact_id"],
+                         svc.list_contacts(self.conn, self.uid, search="old@")[0]["id"])
+        existing_ids = [r["contact_id"] for r in result["duplicate_in_db"]]
+        res = commit_rows(self.conn, self.uid, result["valid_rows"], lid,
+                          existing_ids=existing_ids)
+        self.assertEqual(res["created"], 1)
+        self.assertEqual(res["added_existing_to_list"], 1)
+        _lst, members = svc.list_members(self.conn, self.uid, lid)
+        self.assertEqual(sorted(m["email"] for m in members),
+                         ["new@example.com", "old@example.com"])
+        # ignore_existing=True -> existing contact is NOT added
+        ok, _, lid2 = svc.create_contact_list(self.conn, self.uid, "Second")
+        res = commit_rows(self.conn, self.uid, [], lid2,
+                          existing_ids=existing_ids, ignore_existing=True)
+        self.assertEqual(res["added_existing_to_list"], 0)
+        _lst, members = svc.list_members(self.conn, self.uid, lid2)
+        self.assertEqual(members, [])
+
+    def test_add_and_remove_member_and_list_filter(self):
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "VIP")
+        ok, _, cid = svc.create_contact(self.conn, self.uid, "ali@example.com", "Ali", "Khan")
+        ok, _, cid2 = svc.create_contact(self.conn, self.uid, "bob@example.com", "Bob", "X")
+        ok, msg, n = svc.add_members(self.conn, self.uid, lid, [cid])
+        self.assertTrue(ok, msg)
+        self.assertEqual(n, 1)
+        filtered = svc.list_contacts(self.conn, self.uid, list_id=lid)
+        self.assertEqual([c["email"] for c in filtered], ["ali@example.com"])
+        self.assertEqual(svc.count_contacts(self.conn, self.uid, list_id=lid), 1)
+        self.assertTrue(svc.remove_member(self.conn, self.uid, lid, cid))
+        self.assertEqual(svc.list_contacts(self.conn, self.uid, list_id=lid), [])
+
+    def test_campaign_edit_paused_delete_ended_and_recipient_override(self):
+        svc.create_smtp_server(self.conn, self.user,
+                               {"label": "Test", "host": "smtp.example.com", "port": "587",
+                                "encryption": "tls", "username": "user", "password": "secret",
+                                "from_email": "sender@example.com"})
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "Launch")
+        ok, _, cid = svc.create_contact(self.conn, self.uid, "a@example.com", "Ann", "A")
+        svc.add_members(self.conn, self.uid, lid, [cid])
+        ok, _, camp_id = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi {{first_name}}",
+            "sender_name": "S", "sender_email": "sender@example.com",
+            "html_body": "<p>Hello</p>", "contact_list_id": lid})
+        self.assertTrue(ok)
+        ok, _ = svc.start_campaign(self.conn, self.uid, camp_id)
+        self.assertTrue(ok)
+        ok, _ = svc.pause_campaign(self.conn, self.uid, camp_id)
+        self.assertTrue(ok)
+        # web: draft OR paused campaigns can be edited
+        ok, msg = svc.update_campaign(self.conn, self.uid, camp_id, {
+            "name": "Launch 2", "subject": "Hi {{first_name}}",
+            "sender_name": "S", "sender_email": "sender@example.com",
+            "html_body": "<p>Hello 2</p>", "contact_list_id": lid})
+        self.assertTrue(ok, msg)
+        # web: per-recipient override only while paused + pending
+        recip = svc.campaign_recipients(self.conn, self.uid, camp_id)[0]
+        ok, msg = svc.update_recipient_override(
+            self.conn, self.uid, camp_id, recip["id"],
+            subject_override="Personal hi", html_body_override="<p>Just for you</p>")
+        self.assertTrue(ok, msg)
+        recip = svc.campaign_recipients(self.conn, self.uid, camp_id)[0]
+        self.assertEqual(recip["subject_override"], "Personal hi")
+        # override must not be empty when set
+        ok, _ = svc.update_recipient_override(
+            self.conn, self.uid, camp_id, recip["id"], subject_override="  ")
+        self.assertFalse(ok)
+        # cancel, then delete an ended campaign (web allows it)
+        ok, _ = svc.cancel_campaign(self.conn, self.uid, camp_id)
+        self.assertTrue(ok)
+        ok, msg = svc.delete_campaign(self.conn, self.uid, camp_id)
+        self.assertTrue(ok, msg)
+        # bulk delete skips active campaigns
+        ok, _, camp2 = svc.create_campaign(self.conn, self.uid, {
+            "name": "Draft", "subject": "S", "sender_name": "S",
+            "sender_email": "sender@example.com", "html_body": "<p>x</p>",
+            "contact_list_id": lid})
+        deleted, skipped = svc.delete_many_campaigns(self.conn, self.uid, [camp2, 99999])
+        self.assertEqual((deleted, skipped), (1, 1))
+
+    def test_bulk_add_backups_to_pool(self):
+        data = {"label": "B1", "host": "smtp.example.com", "port": "587",
+                "encryption": "tls", "username": "u", "password": "secret",
+                "from_email": "a@b.com"}
+        ok, _, b1 = svc.submit_smtp_backup(self.conn, self.user, data)
+        self.assertTrue(ok)
+        ok, _, b2 = svc.submit_smtp_backup(self.conn, self.user,
+                                           dict(data, label="B2"))
+        self.assertTrue(ok)
+        added, skipped = svc.bulk_add_backups_to_pool(self.conn, self.user, [b1, b2])
+        self.assertEqual((added, skipped), (2, 0))
+        added, skipped = svc.bulk_add_backups_to_pool(self.conn, self.user, [b1])
+        self.assertEqual((added, skipped), (0, 1))
+
+    def test_export_csv_has_created_at_column(self):
+        svc.create_contact(self.conn, self.uid, "ali@example.com", "Ali", "Khan")
+        path = os.path.join(self.tmp.name, "out.csv")
+        svc.export_contacts_csv(self.conn, self.uid, path)
+        with open(path) as f:
+            header = f.readline().strip()
+        self.assertEqual(header, "email,first_name,last_name,status,created_at")
+
+
 if __name__ == "__main__":
     unittest.main()

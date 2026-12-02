@@ -34,17 +34,38 @@ python -m unittest tests.smoke_test -v
 | Area | Desktop implementation |
 |---|---|
 | Auth | Login / register; first user = admin; PBKDF2-HMAC-SHA256 password hashes; 5 failed logins / 15 min rate limit; inactive/suspended accounts blocked |
-| Dashboard | Real stat cards (total / running / completed / draft campaigns, recipients, submitted, failed, bounced) + recent campaigns — zero counts shown honestly when empty |
-| Campaigns | Full CRUD (draft-only edit/delete, web rule), workspace with recipient list, test send, Start / Pause / Resume / Cancel / Retry Failed / Restart as Draft, attachments (4 MB/file, 7 MB/campaign; PDF, Word, Excel, CSV, TXT, images, ZIP), per-recipient status table |
-| Contacts | CRUD, search + status filter, CSV import with preview → commit, CSV export (formula-injection safe), bulk delete |
-| Contact Lists | CRUD, add/remove members |
+| Dashboard | 4 stat cards (total / running / completed / draft) + Delivery overview bar chart (recipients / submitted / failed / bounced) + recent campaigns — zero counts shown honestly when empty |
+| Campaigns | Full CRUD (edit: draft or paused; delete: draft/paused/ended, web rules; bulk delete skips active), workspace with recipient list (searchable), test send (real audience sample for personalisation), Start / Pause / Resume / Cancel / Retry Failed / Restart as Draft, attachments (4 MB/file, 7 MB/campaign; PDF, Word, Excel, CSV, TXT, images, ZIP), per-recipient status table + per-recipient override editor (paused campaigns only), Save as Template, Preferred SMTP server picker |
+| Contacts | CRUD (email is not editable, web rule; status auto-set from suppression list on create), search + status + list filters, 25/page pagination, CSV import with preview → commit, CSV export incl. `created_at` (formula-injection safe), bulk delete, bulk Add to list |
+| Contact Lists | CRUD, add/remove members; double-click a list (or View in Contacts) opens Contacts filtered to that list |
 | Templates | CRUD + duplicate, `{{first_name}}` `{{last_name}}` `{{email}}` `{{var1}}`… personalisation preview |
-| SMTP Servers | CRUD, test connection, reactivate (quarantine reset), CSV import (`label,host,port,encryption,username,password,from_email,from_name`) |
-| SMTP Backup | Submit, list, import CSV, my contributions count, reveal password (admin only, audit-logged), add to pool |
+| SMTP Servers | CRUD, test connection, reactivate (quarantine reset), CSV import (`label,host,port,encryption,username,password,from_email,from_name`), provider presets (Gmail / Brevo / SendGrid / Mailgun fill the Host) |
+| SMTP Backup | Submit, list, import CSV, my contributions count, reveal password (admin only, audit-logged), add to pool, bulk Add selected to pool |
 | Users (admin) | User list, create users, grant/revoke SMTP permission (`can_manage_own_smtp`), set status |
 | Settings | Queue batch size, send delay, max attempts, lock timeout, backoff, CSV limits, app name, open registration |
 | Analytics | Sent / delivered / failed / bounced / pending counts + per-campaign table, from local data |
 | Sending engine | In-process background worker thread (see below) |
+
+## Contact → list flow (fixed 2026-12-02)
+
+This was the reported bug: adding a contact never put it in a list.
+The web flow is now replicated exactly:
+
+- **Add Contact** has an "Add to list (optional)" picker, pre-filled with
+  the list you are currently viewing, plus "+ Create new list…" (with a
+  new-list name field) and Variable 1–10 personalisation fields.
+- Adding an **existing** contact with a list chosen does not error — the
+  existing contact is added to that list (web `already_exists` behaviour).
+  Only a duplicate with no list is rejected.
+- **Bulk bar:** select contacts (Ctrl+click) → "Add selected to list…".
+- **CSV import:** the preview lets you pick a list (or create a new one)
+  and choose whether existing contacts are added to it or ignored;
+  existing contacts matched in the file are added to the list too.
+- **Lists page:** double-click a list (or "View in Contacts") opens
+  Contacts filtered to that list's members; member count updates
+  immediately after any add/remove.
+- Creating a contact whose email is on the suppression list creates it
+  as `unsubscribed` (web rule); editing a contact cannot change its email.
 
 ## Sending engine (worker)
 
@@ -83,6 +104,11 @@ every 2 seconds. Behaviour is otherwise identical to the web queue:
 | SMTP backup pool / contributions | Identical; on desktop all users share one local database, so "contributions" are local users |
 | callx-widget softphone | Excluded (unrelated bundle) |
 | Dark theme (cyan accent `#22d3ee`) | Matched in tkinter as closely as ttk allows; light theme palette also defined in `app/ui/theme.py` |
+| Contacts pagination (25/page, web) | Implemented (25/page, Prev/Next, total count) |
+| Campaign tabs / autosave (web workspace keeps several unsaved tabs) | Not implemented — desktop edits one campaign at a time via a Save dialog; test-send uses the saved campaign, not unsaved editor text |
+| Campaign recipient override (paused campaign, pending recipient) | Implemented (Edit recipient email in the Recipients window) |
+| XLSX import (web accepts .xlsx via PhpSpreadsheet) | CSV only — stdlib-only desktop has no spreadsheet reader |
+| Template HTML preview (web iframe) | Text preview with personalisation rendered (no HTML rendering in tkinter) |
 
 ## Security notes
 

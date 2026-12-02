@@ -102,12 +102,13 @@ def analyze_csv(path: str, user_id: int, conn) -> dict:
                 "custom_data": json.dumps(custom) if custom else None,
             }
 
-        existing = {r[0] for r in conn.execute(
-            "SELECT email FROM contacts WHERE user_id=?", (user_id,))}
+        existing = {r[0]: r[1] for r in conn.execute(
+            "SELECT email, id FROM contacts WHERE user_id=?", (user_id,))}
         dup_db = []
         for email, data in list(valid.items()):
             if email in existing:
-                dup_db.append({"row": data["row"], "email": email})
+                dup_db.append({"row": data["row"], "email": email,
+                               "contact_id": existing[email]})
                 del valid[email]
 
         suppressed = {r[0] for r in conn.execute(
@@ -119,6 +120,7 @@ def analyze_csv(path: str, user_id: int, conn) -> dict:
         return {
             "ok": True,
             "total_rows": len(rows),
+            "suppressed_count": sum(1 for d in valid.values() if d["suppressed"]),
             "valid_count": len(valid),
             "invalid": invalid[:DETAIL_CAP],
             "invalid_count": len(invalid),
@@ -131,8 +133,11 @@ def analyze_csv(path: str, user_id: int, conn) -> dict:
 
 
 def commit_rows(conn, user_id: int, valid_rows: list[dict],
-                list_id: int | None = None) -> dict:
-    """Insert previewed valid rows; optionally add them to a list."""
+                list_id: int | None = None, existing_ids: list[int] | None = None,
+                ignore_existing: bool = False) -> dict:
+    """Insert previewed valid rows; optionally add them to a list.
+    Web (CsvImportService::commit): contacts that already existed are
+    ALSO added to the chosen list unless ignore_existing is set."""
     created, skipped = 0, 0
     ids = []
     for data in valid_rows:
@@ -147,10 +152,18 @@ def commit_rows(conn, user_id: int, valid_rows: list[dict],
             created += 1
         except Exception:
             skipped += 1
+    added_existing = 0
     if list_id:
         for cid in ids:
             conn.execute(
                 "INSERT OR IGNORE INTO contact_list_members (list_id, contact_id)"
                 " VALUES (?,?)", (list_id, cid))
+        if existing_ids and not ignore_existing:
+            for cid in existing_ids:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO contact_list_members"
+                    " (list_id, contact_id) VALUES (?,?)", (list_id, cid))
+                added_existing += cur.rowcount
     conn.commit()
-    return {"created": created, "skipped": skipped, "ids": ids}
+    return {"created": created, "skipped": skipped, "ids": ids,
+            "added_existing_to_list": added_existing}

@@ -13,8 +13,14 @@ from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
 
 
 def _smtp_fields(parent, app, initial=None, require_password=True):
+    """Web smtp-servers.js provider presets: Gmail / Brevo / SendGrid /
+    Mailgun fill the Host when it is left blank; Other = free host."""
+    providers = {"Gmail": "smtp.gmail.com", "Brevo": "smtp-relay.brevo.com",
+                 "SendGrid": "smtp.sendgrid.net", "Mailgun": "smtp.mailgun.org"}
     initial = dict(initial or {})
-    fields = [("label", "Label", "text", None), ("host", "Host", "text", None),
+    fields = [("provider", "Provider preset (fills Host if left blank)", "combo",
+               ["(other / custom)"] + list(providers)),
+              ("label", "Label", "text", None), ("host", "Host", "text", None),
               ("port", "Port", "text", None),
               ("encryption", "Encryption", "combo", ["tls", "ssl", "none"]),
               ("username", "Username", "text", None),
@@ -23,8 +29,14 @@ def _smtp_fields(parent, app, initial=None, require_password=True):
               ("from_name", "From name", "text", None)]
     initial.setdefault("port", "587")
     initial.setdefault("encryption", "tls")
+    host = (initial.get("host") or "").strip().lower()
+    initial["provider"] = next((label for label, h in providers.items() if h == host),
+                               "(other / custom)")
     dlg = FormDialog(parent, "SMTP Server", fields, initial, app.pal)
-    return dlg.result
+    result = dlg.result
+    if result and result.get("provider") in providers and not (result.get("host") or "").strip():
+        result["host"] = providers[result["provider"]]
+    return result
 
 
 class SmtpServersPage(ttk.Frame):
@@ -134,7 +146,9 @@ class SmtpBackupPage(ttk.Frame):
         btns = ttk.Frame(self)
         btns.pack(fill="x", pady=6)
         for label, fn in [("Reveal password (admin)", self.reveal),
-                          ("Add to pool", self.add_to_pool), ("Delete", self.delete)]:
+                          ("Add to pool", self.add_to_pool),
+                          ("Add selected to pool", self.bulk_add_to_pool),
+                          ("Delete", self.delete)]:
             ttk.Button(btns, text=label, command=fn).pack(side="left", padx=2)
 
     def refresh(self):
@@ -176,6 +190,16 @@ class SmtpBackupPage(ttk.Frame):
             return
         ok, msg = svc.add_backup_to_pool(self.app.conn, self.app.user, b["id"])
         (info if ok else error)(self, msg)
+        self.refresh()
+
+    def bulk_add_to_pool(self):
+        """Web: 'Add Selected to SMTP Pool (n)' bulk button."""
+        ids = selected_ids(self.tree)
+        if not ids:
+            warn(self, "Select at least one backup server (Ctrl+click for several).")
+            return
+        added, skipped = svc.bulk_add_backups_to_pool(self.app.conn, self.app.user, ids)
+        info(self, f"Added {added} server(s) to the pool; {skipped} skipped (already added or no permission).")
         self.refresh()
 
     def delete(self):

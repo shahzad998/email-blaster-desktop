@@ -103,58 +103,136 @@ def analytics_summary(conn, user_id: int) -> dict:
 
 
 # ---------------------------------------------------------------- contacts
-def list_contacts(conn, user_id, search="", status="", limit=500):
+def list_contacts(conn, user_id, search="", status="", limit=500, list_id=None,
+                  offset=0):
+    """Web: GET /api/contacts/list.php — q/status/list_id filters, 25/page.
+    Desktop default limit 500 keeps the table usable; callers needing a
+    page pass limit=25 + offset."""
     sql = "SELECT * FROM contacts WHERE user_id=?"
     params: list = [user_id]
+    if list_id:
+        sql += (" AND id IN (SELECT contact_id FROM contact_list_members"
+                " WHERE list_id=?)")
+        params.append(list_id)
     if search:
         sql += " AND (email LIKE ? OR first_name LIKE ? OR last_name LIKE ?)"
         params += [f"%{search}%"] * 3
     if status:
         sql += " AND status=?"
         params.append(status)
-    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
-    params.append(limit)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    params += [limit, offset]
     return _rows(conn, sql, params)
 
 
+def count_contacts(conn, user_id, search="", status="", list_id=None):
+    sql = "SELECT COUNT(*) FROM contacts WHERE user_id=?"
+    params: list = [user_id]
+    if list_id:
+        sql += (" AND id IN (SELECT contact_id FROM contact_list_members"
+                " WHERE list_id=?)")
+        params.append(list_id)
+    if search:
+        sql += " AND (email LIKE ? OR first_name LIKE ? OR last_name LIKE ?)"
+        params += [f"%{search}%"] * 3
+    if status:
+        sql += " AND status=?"
+        params.append(status)
+    return conn.execute(sql, params).fetchone()[0]
+
+
 def create_contact(conn, user_id, email, first_name=None, last_name=None,
-                   status="subscribed", custom_data=None):
+                   status="subscribed", custom_data=None, list_id=None,
+                   new_list_name=None):
+    """Web: POST /api/contacts/create.php (ContactController::create).
+    - custom_data keys must be variable1..variable10, each <= 1000 chars.
+    - first/last names are trimmed to 100 chars.
+    - status is NOT a web create field: a suppressed email is created
+      unsubscribed, otherwise subscribed (ContactService::create).
+    - list_id: the new contact is added to that list.
+    - new_list_name: a list by that name is created first (409 if it
+      already exists); the contact goes into the new list.
+    - an existing contact + a list: no error — the existing contact is
+      added to the list (web returns already_exists=true). Only a
+      duplicate with NO list is an error."""
     email = (email or "").strip().lower()
     if not is_valid_email(email):
         return False, "Enter a valid email address.", None
-    if status not in CONTACT_STATUSES:
+    first_name = (first_name or "").strip()[:100] or None
+    last_name = (last_name or "").strip()[:100] or None
+    custom = {}
+    for key, value in (custom_data or {}).items():
+        if not re.match(r"^variable(?:10|[1-9])$", str(key)) or not isinstance(value, str):
+            return False, "Personalization variables must be variable1 through variable10.", None
+        value = value.strip()
+        if len(value) > 1000:
+            return False, "Each personalization variable must be at most 1000 characters.", None
+        if value:
+            custom[key] = value
+    # Resolve the destination list first (web validates it before the
+    # duplicate check, so a bad list never silently drops the contact).
+    target_list_id = None
+    if new_list_name is not None:
+        name = new_list_name.strip()
+        if not name or len(name) > 190:
+            return False, "Enter a list name up to 190 characters.", None
+        existing_list = _row(conn, "SELECT * FROM contact_lists WHERE user_id=? AND name=?",
+                             (user_id, name))
+        if existing_list:
+            return False, "A list with this name already exists. Select the existing list instead.", None
+        target_list_id = create_contact_list(conn, user_id, name)[2]
+    elif list_id:
+        if not _row(conn, "SELECT * FROM contact_lists WHERE id=? AND user_id=?",
+                    (list_id, user_id)):
+            return False, "Selected list was not found.", None
+        target_list_id = list_id
+    existing = _row(conn, "SELECT * FROM contacts WHERE user_id=? AND email=?",
+                    (user_id, email))
+    if existing:
+        if target_list_id is None:
+            return False, "A contact with this email already exists. Choose a list to add the existing contact to it.", None
+        _ok, msg, n = add_members(conn, user_id, target_list_id, [existing["id"]])
+        if n > 0:
+            return True, "Existing contact added to the selected list.", existing["id"]
+        return True, "This contact is already in the selected list.", existing["id"]
+    if is_suppressed(conn, user_id, email):
+        status = "unsubscribed"
+    elif status not in CONTACT_STATUSES:
         return False, "Invalid contact status.", None
-    if conn.execute("SELECT 1 FROM contacts WHERE user_id=? AND email=?",
-                    (user_id, email)).fetchone():
-        return False, "A contact with this email already exists.", None
     cur = conn.execute(
         "INSERT INTO contacts (user_id, email, first_name, last_name, status, custom_data)"
         " VALUES (?,?,?,?,?,?)",
-        (user_id, email, first_name or None, last_name or None, status,
-         json.dumps(custom_data) if custom_data else None))
+        (user_id, email, first_name, last_name, status,
+         json.dumps(custom) if custom else None))
+    contact_id = cur.lastrowid
+    if target_list_id is not None:
+        conn.execute(
+            "INSERT OR IGNORE INTO contact_list_members (list_id, contact_id)"
+            " VALUES (?,?)", (target_list_id, contact_id))
     conn.commit()
-    return True, "Contact created.", cur.lastrowid
+    if target_list_id is not None:
+        return True, "Contact added to the selected list.", contact_id
+    return True, "Contact created.", contact_id
 
 
 def update_contact(conn, user_id, contact_id, **fields):
+    """Web: POST /api/contacts/update.php — email is NOT editable (the
+    web edit form disables it); only first_name (<=100), last_name
+    (<=100) and status change."""
     contact = _row(conn, "SELECT * FROM contacts WHERE id=? AND user_id=?",
                    (contact_id, user_id))
     if not contact:
         return False, "Contact not found."
-    email = (fields.get("email") or contact["email"]).strip().lower()
-    if not is_valid_email(email):
-        return False, "Enter a valid email address."
+    email = contact["email"]
     status = fields.get("status") or contact["status"]
     if status not in CONTACT_STATUSES:
         return False, "Invalid contact status."
-    if email != contact["email"] and conn.execute(
-            "SELECT 1 FROM contacts WHERE user_id=? AND email=?", (user_id, email)).fetchone():
-        return False, "A contact with this email already exists."
     old_status = contact["status"]
     conn.execute(
-        "UPDATE contacts SET email=?, first_name=?, last_name=?, status=?,"
+        "UPDATE contacts SET first_name=?, last_name=?, status=?,"
         " updated_at=CURRENT_TIMESTAMP WHERE id=?",
-        (email, fields.get("first_name") or None, fields.get("last_name") or None,
+        ((fields.get("first_name") or "").strip()[:100] or None,
+         (fields.get("last_name") or "").strip()[:100] or None,
          status, contact_id))
     # ContactService::update keeps status <-> unsubscribe_list in sync both ways.
     if status in ("unsubscribed", "bounced", "blocked") and old_status == "subscribed":
@@ -190,12 +268,13 @@ def export_contacts_csv(conn, user_id, path) -> int:
     rows = list_contacts(conn, user_id, limit=100000)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["email", "first_name", "last_name", "status"])
+        w.writerow(["email", "first_name", "last_name", "status", "created_at"])
         for r in rows:
             w.writerow([sanitize_export_cell(r["email"]),
                         sanitize_export_cell(r.get("first_name")),
                         sanitize_export_cell(r.get("last_name")),
-                        sanitize_export_cell(r["status"])])
+                        sanitize_export_cell(r["status"]),
+                        sanitize_export_cell(r.get("created_at"))])
     return len(rows)
 
 
@@ -395,8 +474,8 @@ def update_campaign(conn, user_id, campaign_id, data: dict):
     camp = get_campaign(conn, user_id, campaign_id)
     if not camp:
         return False, "Campaign not found."
-    if camp["status"] != "draft":
-        return False, "Only draft campaigns can be edited."
+    if camp["status"] not in ("draft", "paused"):
+        return False, "Only draft or paused campaigns can be edited."
     err = validate_campaign(data)
     if err:
         return False, err
@@ -419,20 +498,75 @@ def delete_campaign(conn, user_id, campaign_id):
     camp = get_campaign(conn, user_id, campaign_id)
     if not camp:
         return False, "Campaign not found."
-    if camp["status"] != "draft":
-        return False, "Only draft campaigns can be deleted."
+    if camp["status"] not in ("draft", "paused", "completed", "cancelled", "failed"):
+        return False, "Only draft, paused or ended campaigns can be deleted."
     conn.execute("DELETE FROM attachments WHERE campaign_id=?", (campaign_id,))
+    conn.execute("DELETE FROM email_jobs WHERE campaign_id=?", (campaign_id,))
+    conn.execute("DELETE FROM campaign_recipients WHERE campaign_id=?", (campaign_id,))
     conn.execute("DELETE FROM campaigns WHERE id=?", (campaign_id,))
     conn.commit()
     return True, "Campaign deleted."
 
 
-def campaign_recipients(conn, user_id, campaign_id):
+def delete_many_campaigns(conn, user_id, ids):
+    """Web: POST /api/campaigns/delete.php with ids[] — deletes what it
+    can, skips active/in-flight campaigns."""
+    deleted, skipped = 0, 0
+    for cid in ids:
+        ok, _msg = delete_campaign(conn, user_id, cid)
+        if ok:
+            deleted += 1
+        else:
+            skipped += 1
+    return deleted, skipped
+
+
+def campaign_recipients(conn, user_id, campaign_id, search=""):
     if not get_campaign(conn, user_id, campaign_id):
         return []
-    return _rows(conn,
-                 "SELECT * FROM campaign_recipients WHERE campaign_id=?"
-                 " ORDER BY id", (campaign_id,))
+    sql = ("SELECT * FROM campaign_recipients WHERE campaign_id=?")
+    params: list = [campaign_id]
+    if search:
+        sql += " AND (email_snapshot LIKE ? OR name_snapshot LIKE ?)"
+        params += [f"%{search}%"] * 2
+    sql += " ORDER BY id"
+    return _rows(conn, sql, params)
+
+
+def update_recipient_override(conn, user_id, campaign_id, recipient_id,
+                              subject_override=None, html_body_override=None,
+                              plain_text_body_override=None):
+    """Web: POST /api/campaigns/recipient-update.php
+    (CampaignRecipientOverrideService::update). Only a PAUSED campaign,
+    only a still-pending recipient; an enabled override must not be
+    empty (subject <=255, bodies <=500000 chars); clearing an override
+    (None) falls back to the campaign content."""
+    camp = get_campaign(conn, user_id, campaign_id)
+    if not camp:
+        return False, "Campaign not found."
+    if camp["status"] != "paused":
+        return False, "Pause the campaign before editing an individual email."
+    recip = _row(conn,
+                 "SELECT * FROM campaign_recipients WHERE id=? AND campaign_id=?",
+                 (recipient_id, campaign_id))
+    if not recip or recip["status"] != "pending":
+        return False, "This email is no longer pending. Refresh the queue and try again."
+    if subject_override is not None and (not subject_override.strip()
+                                         or len(subject_override) > 255):
+        return False, "A custom subject is required and must be 255 characters or fewer."
+    if html_body_override is not None and not html_body_override.strip():
+        return False, "A custom HTML body is required when the body override is enabled."
+    if ((html_body_override or "") and len(html_body_override) > 500000
+            or (plain_text_body_override or "") and len(plain_text_body_override) > 500000):
+        return False, "The individual email content exceeds the allowed size."
+    conn.execute(
+        "UPDATE campaign_recipients SET subject_override=?,"
+        " html_body_override=?, plain_text_body_override=?,"
+        " updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (subject_override, html_body_override, plain_text_body_override,
+         recipient_id))
+    conn.commit()
+    return True, "This recipient email was updated. Other pending emails are unchanged."
 
 
 def campaign_stats(conn, user_id, campaign_id):
@@ -609,7 +743,17 @@ def test_send(conn, user_id, campaign_id, to_email, smtp_factory=None):
     if not is_valid_email((to_email or "").strip().lower()):
         return False, "Enter a valid test email address."
     pool = (smtp_factory or SmtpPool)(conn, user_id, camp.get("smtp_server_id"))
+    # Web: prefer a contact with the same email, else sample the
+    # campaign's recipient list, so {{first_name}} etc. render real data.
     sample = {"first_name": "Test", "last_name": "User", "email": to_email}
+    contact = _row(conn, "SELECT * FROM contacts WHERE user_id=? AND email=?",
+                   (user_id, to_email.strip().lower()))
+    if contact is None and camp.get("contact_list_id"):
+        eligible = eligible_for_list(conn, camp["contact_list_id"], user_id)
+        contact = eligible[0] if eligible else None
+    if contact is not None:
+        sample = variables_for_contact(contact)
+        sample["email"] = contact.get("email") or to_email
     ok, _sid, err = pool.send_email(
         camp.get("sender_name") or "", camp.get("sender_email") or "",
         to_email, render(camp["subject"], sample),
@@ -878,6 +1022,19 @@ def add_backup_to_pool(conn, user: dict, backup_id):
         " added_at=CURRENT_TIMESTAMP WHERE id=?", (cur.lastrowid, backup_id))
     conn.commit()
     return True, "Backup added to the SMTP pool."
+
+
+def bulk_add_backups_to_pool(conn, user: dict, backup_ids):
+    """Web: POST /api/smtp-backup/bulk-add-to-pool.php — adds each
+    selected backup to the pool, counts successes."""
+    added, skipped = 0, 0
+    for bid in backup_ids:
+        ok, _msg = add_backup_to_pool(conn, user, bid)
+        if ok:
+            added += 1
+        else:
+            skipped += 1
+    return added, skipped
 
 
 def delete_smtp_backup(conn, user: dict, backup_id):

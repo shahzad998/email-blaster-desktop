@@ -103,7 +103,7 @@ class App:
             items.append(("settings", "Settings", SettingsPage))
         return items
 
-    def show_page(self, key):
+    def show_page(self, key, contact_list_id=None):
         if key not in self.pages:
             return
         if self.current:
@@ -114,7 +114,9 @@ class App:
                              else "Sidebar.TButton")
         page = self.pages[key]
         page.pack(fill="both", expand=True)
-        if hasattr(page, "refresh"):
+        if contact_list_id is not None and hasattr(page, "set_list_filter"):
+            page.set_list_filter(contact_list_id)
+        elif hasattr(page, "refresh"):
             page.refresh()
 
     def _on_worker_event(self, _event):
