@@ -64,6 +64,30 @@ def style_for(root, pal: dict):
                  foreground=pal["text2"], font=("Segoe UI", 9, "bold"), padding=(8, 8))
     st.map("Treeview", background=[("selected", pal["accent"])],
            foreground=[("selected", pal["accent_fg"])])
+    # Modern scrollbars, everywhere (every table via make_tree, every
+    # long form via FormDialog): wide enough to grab, flat thumb with
+    # no arrow buttons or grip lines, light track. The clam default is
+    # a thin bar with arrows at both ends, which looks dated and is
+    # hard to hit. Hover darkens the thumb; pressing it uses accent.
+    # The arrows are removed from the layout itself; in clam the bar's
+    # rendered width follows arrowsize, so width and arrowsize are
+    # both 18 to get an 18 px bar.
+    st.layout("Vertical.TScrollbar",
+              [("Vertical.Scrollbar.trough", {"children":
+                [("Vertical.Scrollbar.thumb", {"expand": "1",
+                                               "sticky": "ns"})],
+                "sticky": "ns"})])
+    st.layout("Horizontal.TScrollbar",
+              [("Horizontal.Scrollbar.trough", {"children":
+                [("Horizontal.Scrollbar.thumb", {"expand": "1",
+                                                 "sticky": "we"})],
+                "sticky": "we"})])
+    st.configure("TScrollbar", width=18, arrowsize=18, gripcount=0,
+                 borderwidth=0, troughcolor=pal["bg"],
+                 background="#c3c9d6", lightcolor=pal["bg"],
+                 darkcolor=pal["bg"], bordercolor=pal["bg"])
+    st.map("TScrollbar", background=[("pressed", pal["accent"]),
+                                     ("active", "#9aa3b5")])
     st.configure("TNotebook", background=pal["bg"], borderwidth=0)
     st.configure("TNotebook.Tab", background=pal["panel_alt"],
                  foreground=pal["text2"], padding=(12, 6))

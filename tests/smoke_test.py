@@ -2120,5 +2120,50 @@ class CrudRound4Test(unittest.TestCase):
         self.assertFalse(svc.remove_member(self.conn, self.uid, lid, cid))
 
 
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class ModernScrollbarTest(unittest.TestCase):
+    """Scrollbars are modern everywhere: wide flat thumb, no arrow
+    buttons or grip lines, light track — the thin clam default with
+    arrows at both ends looked dated and was hard to grab."""
+
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.geometry("800x600")
+        from app.ui.helpers import make_tree, style_for
+        from app.ui.theme import palette
+        self.pal = palette("light")
+        self.st = style_for(self.root, self.pal)
+        self.make_tree = make_tree
+        self.root.update_idletasks()
+
+    def tearDown(self):
+        self.root.destroy()
+
+    def test_scrollbar_style_is_wide_flat_and_arrowless(self):
+        self.assertEqual(str(self.st.lookup("TScrollbar", "width")), "18")
+        self.assertEqual(str(self.st.lookup("TScrollbar", "arrowsize")), "18")
+        self.assertEqual(str(self.st.lookup("TScrollbar", "gripcount")), "0")
+        self.assertEqual(self.st.lookup("TScrollbar", "troughcolor"), self.pal["bg"])
+        for orient in ("Vertical", "Horizontal"):
+            layout = str(self.st.layout(f"{orient}.TScrollbar"))
+            self.assertNotIn("arrow", layout.lower())
+
+    def test_table_scrollbar_is_actually_16px_wide(self):
+        from tkinter import ttk
+        frame = tk.Frame(self.root)
+        frame.pack(fill="both", expand=True)
+        tree = self.make_tree(frame, [("id", "ID"), ("name", "Name")],
+                              {"id": 50, "name": 300})
+        for i in range(30):
+            tree.insert("", "end", values=(i, f"Row {i}"))
+        self.root.update_idletasks()
+        self.root.update()
+        bars = [w for w in frame.winfo_children()
+                if isinstance(w, ttk.Scrollbar)]
+        self.assertEqual(len(bars), 2)
+        vertical = next(b for b in bars if str(b.cget("orient")) == "vertical")
+        self.assertGreaterEqual(vertical.winfo_width(), 16)
+
+
 if __name__ == "__main__":
     unittest.main()
