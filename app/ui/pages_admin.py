@@ -430,14 +430,8 @@ class SettingsPage(ttk.Frame):
         self.reg_var = tk.BooleanVar(value=bool(cfg.get("allow_registration")))
         ttk.Checkbutton(content, text="Allow open self-registration (web default: closed after first admin)",
                         variable=self.reg_var).pack(anchor="w", pady=10)
-        note = ttk.Label(content, text="Note: Brevo is not part of the desktop app — sending uses your SMTP pool only (see README). "
-                                       "SMTP passwords are stored obfuscated in email_blaster.db; keep that file private.",
-                         wraplength=700, justify="left")
-        note.pack(anchor="w", pady=8)
-        def resize(event):
-            canvas.itemconfigure(window, width=event.width)
-            note.configure(wraplength=max(240, event.width - 24))
-        canvas.bind("<Configure>", resize)
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(
+            window, width=event.width))
         canvas.bind("<MouseWheel>", lambda event: self._scroll(canvas, event))
         self._bind_scroll(canvas, content)
 
