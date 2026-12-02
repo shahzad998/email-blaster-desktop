@@ -864,9 +864,6 @@ class CampaignsPage(ttk.Frame):
             nav_label.config(
                 text=f"{queue['total']} pending  ·  Page {page['n']} of {total_pages}  ·  "
                      "Pause the campaign to edit one email.")
-        reload(1)
-        # Double-click a row opens the same override editor as the button.
-        tree.bind("<Double-Button-1>", lambda _e: edit_recipient())
 
         def edit_recipient():
             """Web: per-recipient override editor — only on a PAUSED
@@ -961,6 +958,9 @@ class CampaignsPage(ttk.Frame):
         tree = make_tree(win, [("queue", "Queue #"), ("email", "Email"), ("status", "Status"),
                                ("content", "Content"), ("error", "Error")],
                          {"email": 240, "error": 260})
+        # Double-click a row opens the same override editor as the button.
+        tree.bind("<Double-Button-1>", lambda _e: edit_recipient())
+        reload(1)
 
     def manage_attachments(self):
         c = self._campaign()
@@ -986,7 +986,6 @@ class CampaignsPage(ttk.Frame):
             total_label.config(
                 text=f"Total: {total / 1024:.1f} KB of 7 MB  ·  {len(items)} file(s)  ·  "
                      "Max 4 MB per file (PDF, Word, Excel, CSV, TXT, images, ZIP)")
-        reload()
         btns = ttk.Frame(win)
         btns.pack(side="bottom", fill="x", pady=6)
         def add():
@@ -1011,3 +1010,4 @@ class CampaignsPage(ttk.Frame):
 
         tree = make_tree(win, [("id", "ID"), ("file", "File"), ("size", "Size"), ("mime", "Type")],
                          {"file": 300})
+        reload()

@@ -2640,5 +2640,121 @@ class CampaignTemplateRotationUiTest(unittest.TestCase):
         self.assertIn("Offer B", detail)
 
 
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class WorkspaceWindowsTest(unittest.TestCase):
+    """Regression: the Attachments and Recipients windows must actually
+    open. Their reload() ran before the tree was created, so opening
+    either window crashed (NameError) and the click did nothing at all
+    in the windowed exe, where there is no console to show the error."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+        self.root = tk.Tk()
+        self.root.geometry("1240x800")
+        fake_app = types.SimpleNamespace(conn=self.conn, user=self.user,
+                                         pal=palette("light"),
+                                         current="campaigns")
+        self.page = pages_campaigns.CampaignsPage(self.root, fake_app)
+        self.page.pack(fill="both", expand=True)
+        self.root.update_idletasks()
+        self.root.update()
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "L")
+        self.assertTrue(ok)
+        ok, msg, self.cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi", "sender_name": "Brand",
+            "html_body": "<p>Hello</p>", "contact_list_id": lid,
+            "batch_size": 1, "send_interval_seconds": 30})
+        self.assertTrue(ok, msg)
+        self.page.selected_id = self.cid
+
+    def tearDown(self):
+        self.root.destroy()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _toplevel(self):
+        # The window's parent is the page, not the root — search the
+        # whole widget tree.
+        found = []
+
+        def walk(w):
+            for child in w.winfo_children():
+                if isinstance(child, tk.Toplevel):
+                    found.append(child)
+                walk(child)
+
+        walk(self.root)
+        return found[-1]
+
+    def _find_tree(self, win):
+        found = []
+
+        def walk(w):
+            for child in w.winfo_children():
+                if child.winfo_class() == "Treeview":
+                    found.append(child)
+                walk(child)
+
+        walk(win)
+        return found[0] if found else None
+
+    def _click_button(self, win, text):
+        def walk(w):
+            for child in w.winfo_children():
+                if child.winfo_class() == "TButton" and child.cget("text") == text:
+                    child.invoke()
+                    return True
+                if walk(child):
+                    return True
+            return False
+
+        return walk(win)
+
+    def test_attachments_window_opens_and_add_file_works(self):
+        pdf = os.path.join(self.tmp.name, "offer.pdf")
+        with open(pdf, "wb") as f:
+            f.write(b"%PDF-1.4\nhello\n")
+        # The file picker + popups stay patched for the whole add flow —
+        # the real picker would wait forever for a click.
+        with mock.patch.object(pages_campaigns.filedialog, "askopenfilename",
+                               return_value=pdf), \
+             mock.patch.object(pages_campaigns, "info"), \
+             mock.patch.object(pages_campaigns, "error"):
+            self.page.manage_attachments()
+            self.root.update_idletasks()
+            self.root.update()
+            win = self._toplevel()
+            self.assertIn("Attachments", win.title())
+            tree = self._find_tree(win)
+            self.assertIsNotNone(tree)
+            rows = tree.get_children()
+            self.assertEqual(len(rows), 1)
+            self.assertIn("No attachments yet", tree.item(rows[0])["values"][1])
+            self.assertTrue(self._click_button(win, "Add file"))
+            self.root.update_idletasks()
+            self.root.update()
+        rows = tree.get_children()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("offer.pdf", tree.item(rows[0])["values"][1])
+        items = svc.list_attachments(self.conn, self.uid, self.cid)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["original_filename"], "offer.pdf")
+        self.assertTrue(svc.delete_attachment(self.conn, self.uid, self.cid, items[0]["id"]))
+
+    def test_recipients_window_opens(self):
+        self.page.show_recipients()
+        self.root.update_idletasks()
+        self.root.update()
+        win = self._toplevel()
+        self.assertIn("Recipient Queue", win.title())
+        self.assertIsNotNone(self._find_tree(win))
+
+
 if __name__ == "__main__":
     unittest.main()

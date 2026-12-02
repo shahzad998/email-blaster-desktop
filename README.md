@@ -483,6 +483,10 @@ Building a onefile .exe unpacks the app to a temp dir that is deleted on exit �
 
 Campaigns can now rotate randomly through templates, the same way the SMTP pool rotates servers: open a campaign's workspace and use the new **Rotate templates…** button to tick any of your templates (5, for example) — every mail sent then randomly uses one of them, subject and body both, personalised per recipient as usual. No templates ticked means the campaign uses its own body, exactly as before; a recipient's own override still wins over the template. The pool can only be changed while the campaign is a draft or paused, and deleting a template or a campaign clears it from the pool. The workspace detail line shows the rotating templates. Tests: 112 (new TemplateRotationTest + CampaignTemplateRotationUiTest).
 
+### Fix 2026-12-02 — Attachments window (and Recipients) would not open
+
+The Attachments window crashed the moment it opened, so clicking Attachments (or Recipients) did nothing at all — in the windowed exe there is no console to show the error. Root cause: the window's `reload()` ran before its table was created (`NameError: cannot access free variable 'tree'`), left over from the earlier button-bar layout fix that moved the bars before the table. Both windows now load their tables first, then fill them. Tests: 114 (new WorkspaceWindowsTest opens both windows and drives a real PDF through Add file).
+
 ### Merge 2026-12-02 — Shahzad's login window redesign
 
 Shahzad's own commit `a0a49d4c` ("Refactor login window layout and enhance styling") merged in: fullscreen login window (Escape exits), decorative light-blue canvas background, brand header, centred white card with Sign in / Create account toggle. Note: his push dropped the Dashboard Quick Actions row (New Campaign / Import Contacts / Create Template / Add SMTP Server) — not mentioned in his commit message, and the buttons have no replacement, so they were kept; if the removal was deliberate, say so and they will go.
