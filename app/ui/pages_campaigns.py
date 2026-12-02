@@ -10,6 +10,15 @@ from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
                       open_rendered_html_preview, selected_ids, warn)
 
 CARD_COLORS = ("#e8fbf8", "#fff0f1", "#f2ebff", "#fff2ee")
+ACTION_STYLES = {
+    "Edit": "ActionPurple.TButton", "Preview HTML": "ActionBlue.TButton",
+    "Test Send": "ActionTeal.TButton", "Pause": "ActionOrange.TButton",
+    "Resume": "ActionGreen.TButton", "Cancel": "ActionRed.TButton",
+    "Retry Failed": "ActionOrange.TButton", "Restart as Draft": "ActionGray.TButton",
+    "Recipients": "ActionBlue.TButton", "Attachments": "ActionTeal.TButton",
+    "Save as Template": "ActionPurple.TButton", "Delete": "ActionRed.TButton",
+    "Select All": "ActionGray.TButton", "Delete selected": "ActionRed.TButton",
+}
 
 
 class DashboardPage(ttk.Frame):
@@ -216,7 +225,8 @@ class CampaignsPage(ttk.Frame):
         self.running_status.pack(side="left", padx=8)
         ttk.Button(strip_top, text="Open", command=self._open_running).pack(side="right")
         self.running_bar = ttk.Progressbar(self.running_strip, orient="horizontal",
-                                           mode="determinate")
+                                           mode="determinate",
+                                           style="Modern.Horizontal.TProgressbar")
         self.running_bar.pack(fill="x", pady=(4, 2))
         self.running_stats = ttk.Label(self.running_strip, text="",
                                        font=("Segoe UI", 9))
@@ -225,15 +235,20 @@ class CampaignsPage(ttk.Frame):
         # workspace / detail — created and packed BEFORE the tree
         # (side bottom) so the expanding tree cannot collapse it to
         # 1 px (see make_tree); visually it still sits below the table.
-        det = ttk.LabelFrame(self, text="Campaign workspace", padding=10)
-        det.pack(side="bottom", fill="x", pady=8)
+        det = tk.Frame(self, bg=self.app.pal["panel"],
+                       highlightbackground=self.app.pal["border"],
+                       highlightthickness=1, padx=12, pady=10)
+        det.pack(side="bottom", fill="x", padx=12, pady=(4, 8))
+        tk.Label(det, text="Campaign workspace", bg=self.app.pal["panel"],
+                 fg=self.app.pal["text2"], font=("Segoe UI", 9, "bold")).pack(
+                     anchor="w", pady=(0, 6))
         # Sending progress — web progressPanelHtml: "Sending Progress"
         # + status badge, full-width bar, Total / Submitted / Failed /
         # Pending tiles, polled every 4 s. It sits at the TOP of the
         # workspace so it is the first thing seen when a campaign
         # starts; a draft shows "Not started yet" here instead.
         prog = ttk.Frame(det)
-        prog.pack(fill="x", pady=(0, 8))
+        prog.pack(fill="x", pady=(0, 6))
         title_row = ttk.Frame(prog)
         title_row.pack(fill="x")
         ttk.Label(title_row, text="Sending Progress",
@@ -242,26 +257,25 @@ class CampaignsPage(ttk.Frame):
                                          font=("Segoe UI", 10, "bold"))
         self.progress_status.pack(side="right")
         self.progress_bar = ttk.Progressbar(prog, orient="horizontal",
-                                            mode="determinate")
-        self.progress_bar.pack(fill="x", pady=(6, 8))
+                                            mode="determinate",
+                                            style="Modern.Horizontal.TProgressbar")
+        self.progress_bar.pack(fill="x", pady=(4, 6))
         tiles = ttk.Frame(prog)
         tiles.pack(fill="x")
         self.tile_values = {}
         for i, (key, label) in enumerate([("total", "Total"), ("submitted", "Submitted"),
                                           ("failed", "Failed"), ("pending", "Pending")]):
-            cell = tk.Frame(tiles, bg=self.app.pal["panel"],
-                            highlightbackground=self.app.pal["border"],
-                            highlightthickness=1, padx=12, pady=8)
+            cell = tk.Frame(tiles, bg=self.app.pal["panel_alt"], padx=10, pady=6)
             cell.grid(row=0, column=i, padx=(0 if i == 0 else 8, 0), sticky="nsew")
             tiles.columnconfigure(i, weight=1)
-            tk.Label(cell, text=label, bg=self.app.pal["panel"],
+            tk.Label(cell, text=label, bg=self.app.pal["panel_alt"],
                      fg=self.app.pal["text2"], font=("Segoe UI", 9)).pack(anchor="w")
-            val = tk.Label(cell, text="0", bg=self.app.pal["panel"],
-                           fg=self.app.pal["text"], font=("Segoe UI", 16, "bold"))
+            val = tk.Label(cell, text="0", bg=self.app.pal["panel_alt"],
+                           fg=self.app.pal["text"], font=("Segoe UI", 14, "bold"))
             val.pack(anchor="w")
             self.tile_values[key] = val
         self.progress_label = ttk.Label(prog, text="", wraplength=800, justify="left")
-        self.progress_label.pack(anchor="w", pady=(8, 0))
+        self.progress_label.pack(anchor="w", pady=(6, 0))
         self.detail = ttk.Label(det, text="Select a campaign to see its workspace, recipients and lifecycle controls.",
                                 wraplength=800, justify="left")
         self.detail.pack(anchor="w")
@@ -270,12 +284,12 @@ class CampaignsPage(ttk.Frame):
         # own row so it can never be missed among the small buttons.
         self.start_btn = ttk.Button(det, text="▶  Start Campaign", style="Accent.TButton",
                                     command=self.do_start)
-        self.start_btn.pack(anchor="w", pady=(10, 0))
+        self.start_btn.pack(anchor="w", pady=(8, 0))
         self.start_btn.pack_forget()
         btns = ttk.Frame(det)
-        btns.pack(fill="x", pady=(10, 0))
+        btns.pack(fill="x", pady=(8, 0))
         btns2 = ttk.Frame(det)
-        btns2.pack(fill="x", pady=(4, 0))
+        btns2.pack(fill="x", pady=(3, 0))
         self._action_buttons = {}
         # Two rows: all 13 lifecycle buttons in one row overflow the
         # window and the last ones collapse to 1 px, so the row is
@@ -292,8 +306,9 @@ class CampaignsPage(ttk.Frame):
                          ("Select All", self.select_all_campaigns),
                          ("Delete selected", self.delete_selected)])):
             for label, fn in labels:
-                btn = ttk.Button(row, text=label, command=fn)
-                btn.pack(side="left", padx=2)
+                btn = ttk.Button(row, text=label, style=ACTION_STYLES[label],
+                                 command=fn)
+                btn.pack(side="left", padx=1)
                 self._action_buttons[label] = btn
         self._poll_after = None
         self.after(4000, self._poll_progress)

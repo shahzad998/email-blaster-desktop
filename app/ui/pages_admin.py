@@ -374,9 +374,10 @@ class UsersPage(ttk.Frame):
 
 class SettingsPage(ttk.Frame):
     def __init__(self, parent, app):
-        super().__init__(parent)
+        super().__init__(parent, padding=24)
         self.app = app
-        ttk.Label(self, text="Settings", font=("Segoe UI", 16, "bold")).pack(anchor="w", pady=(4, 12))
+        ttk.Label(self, text="Settings", font=("Segoe UI", 20, "bold")).pack(
+            anchor="w", pady=(0, 14))
         cfg = load_settings()
         self.vars = {}
         for key, label in [("app_name", "App name"),
@@ -387,20 +388,28 @@ class SettingsPage(ttk.Frame):
                            ("queue_max_backoff_minutes", "Max retry backoff, minutes (web default 30)"),
                            ("csv_max_size_bytes", "CSV import max size, bytes (web default 5242880)"),
                            ("csv_max_rows", "CSV import max rows (web default 20000)")]:
-            ttk.Label(self, text=label).pack(anchor="w", pady=(6, 2))
+            ttk.Label(self, text=label, foreground=app.pal["text2"]).pack(
+                anchor="w", pady=(8, 3))
             var = tk.StringVar(value=str(cfg.get(key, "")))
             self.vars[key] = var
-            ttk.Entry(self, textvariable=var, width=40).pack(anchor="w")
-        ttk.Label(self, text="Timezone (IANA name, e.g. Asia/Karachi — used for display only)").pack(anchor="w", pady=(6, 2))
+            ttk.Entry(self, textvariable=var, width=48,
+                      style="Settings.TEntry").pack(fill="x", pady=(0, 4))
+        ttk.Label(self, text="Timezone (IANA name, e.g. Asia/Karachi — used for display only)",
+                  foreground=app.pal["text2"]).pack(anchor="w", pady=(8, 3))
         self.tz_var = tk.StringVar(value=str(cfg.get("timezone", "UTC")))
-        ttk.Entry(self, textvariable=self.tz_var, width=40).pack(anchor="w")
+        ttk.Entry(self, textvariable=self.tz_var, width=48,
+                  style="Settings.TEntry").pack(fill="x", pady=(0, 4))
         self.reg_var = tk.BooleanVar(value=bool(cfg.get("allow_registration")))
         ttk.Checkbutton(self, text="Allow open self-registration (web default: closed after first admin)",
-                        variable=self.reg_var).pack(anchor="w", pady=12)
-        ttk.Button(self, text="Save Settings", style="Accent.TButton", command=self.save).pack(anchor="w", pady=6)
-        ttk.Label(self, text="Note: Brevo is not part of the desktop app — sending uses your SMTP pool only (see README). "
-                             "SMTP passwords are stored obfuscated in email_blaster.db; keep that file private.",
-                  wraplength=700, justify="left").pack(anchor="w", pady=12)
+                        variable=self.reg_var).pack(anchor="w", pady=10)
+        ttk.Button(self, text="Save Settings", style="Accent.TButton",
+                   command=self.save).pack(anchor="w", pady=(4, 10))
+        note = ttk.Label(self, text="Note: Brevo is not part of the desktop app — sending uses your SMTP pool only (see README). "
+                                    "SMTP passwords are stored obfuscated in email_blaster.db; keep that file private.",
+                         wraplength=700, justify="left")
+        note.pack(anchor="w", pady=8)
+        self.bind("<Configure>", lambda event: note.configure(
+            wraplength=max(240, event.width - 48)))
 
     def refresh(self):
         pass

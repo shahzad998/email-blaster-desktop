@@ -42,7 +42,8 @@ def style_for(root, pal: dict):
                  font=("Segoe UI", 10))
     st.configure("TLabelFrame", background=pal["panel"], foreground=pal["text2"])
     st.configure("TButton", background=pal["panel_alt"], foreground=pal["text"],
-                 bordercolor=pal["border"], font=("Segoe UI", 10), padding=6)
+                 bordercolor=pal["border"], borderwidth=0, relief="flat",
+                 font=("Segoe UI", 10), padding=(9, 5))
     st.map("TButton", background=[("active", pal["border"])])
     st.configure("Sidebar.TButton", background="#f8f8fb", foreground=pal["text2"],
                  borderwidth=0, anchor="w", font=("Segoe UI", 10), padding=(12, 9))
@@ -53,9 +54,25 @@ def style_for(root, pal: dict):
                  borderwidth=0, anchor="w", font=("Segoe UI", 10, "bold"), padding=(12, 9))
     st.map("SidebarActive.TButton", background=[("active", "#efedfa")])
     st.configure("Accent.TButton", background=pal["accent"],
-                 foreground=pal["accent_fg"], font=("Segoe UI", 10, "bold"))
+                 foreground=pal["accent_fg"], borderwidth=0, relief="flat",
+                 font=("Segoe UI", 10, "bold"), padding=(10, 5))
+    for name, color, hover in [
+            ("ActionPurple", "#6547d5", "#5035bd"),
+            ("ActionBlue", "#3478c8", "#2864ad"),
+            ("ActionTeal", "#13877d", "#0c7068"),
+            ("ActionGreen", "#238451", "#176d40"),
+            ("ActionOrange", "#c57a20", "#a96316"),
+            ("ActionRed", "#ca4b4b", "#ad3939"),
+            ("ActionGray", "#606b7a", "#4d5867")]:
+        style = f"{name}.TButton"
+        st.configure(style, background=color, foreground="#ffffff", borderwidth=0,
+                     relief="flat", font=("Segoe UI", 9, "bold"), padding=(8, 4))
+        st.map(style, background=[("active", hover)])
     st.configure("TEntry", fieldbackground=pal["input"], foreground=pal["text"],
                  bordercolor=pal["border"])
+    st.configure("Settings.TEntry", fieldbackground=pal["input"],
+                 foreground=pal["text"], bordercolor=pal["border"],
+                 padding=(10, 7))
     st.configure("TCombobox", fieldbackground=pal["input"], foreground=pal["text"])
     st.configure("Treeview", background=pal["panel"], foreground=pal["text"],
                  fieldbackground=pal["input"], bordercolor=pal["border"],
@@ -88,6 +105,9 @@ def style_for(root, pal: dict):
                  darkcolor=pal["bg"], bordercolor=pal["bg"])
     st.map("TScrollbar", background=[("pressed", pal["accent"]),
                                      ("active", "#9aa3b5")])
+    st.configure("Modern.Horizontal.TProgressbar", background=pal["accent"],
+                 troughcolor=pal["panel_alt"], bordercolor=pal["panel_alt"],
+                 lightcolor=pal["accent"], darkcolor=pal["accent"], thickness=7)
     st.configure("TNotebook", background=pal["bg"], borderwidth=0)
     st.configure("TNotebook.Tab", background=pal["panel_alt"],
                  foreground=pal["text2"], padding=(12, 6))
