@@ -315,6 +315,10 @@ pulled first and preserved: light palette retuned to accent `#087f6c`
 
 Shahzad tapped Pause and nothing happened at all: the workspace greyed out every lifecycle button that did not fit the campaign's current status, and a disabled ttk button swallows the click with zero feedback (a draft campaign shows Pause greyed out). All lifecycle buttons are now always clickable; the service validates the status and pops the exact reason instead — e.g. tapping Pause on a draft says "Cannot pause — this campaign is DRAFT. Pause only works while a campaign is queued or running. Start a draft first, then pause it." Resume / Cancel / Retry report their status the same way. No behaviour changed for valid clicks.
 
+### Fix 2026-12-02 — server delete + every delete/edit reports its result
+
+Shahzad reported SMTP servers would not delete, and asked that form data be deletable/editable everywhere. Root cause: the server delete returned a bare bool that the UI ignored — a refused delete (wrong owner / not found) looked exactly like a successful one, the row just stayed there with no message at all. The same silent pattern existed on delete list, delete template, delete attachment and delete backup. Now every delete shows a success or error popup: server delete returns `(ok, message)`, and on success it also clears the deleted server out of campaigns (preferred server → Automatic), jobs, recipients and pacing slots, so nothing keeps pointing at a server that no longer exists. Edit already existed on every form (contacts, lists, templates, SMTP servers, campaigns, recipient overrides, users' status/permission); the web app itself has no edit for SMTP backups or users, so none was added there. Tests: 60 (new: server delete success + reference cleanup, server delete refused for another owner).
+
 ### Genuinely not clonable on desktop (and why)
 
 | Web feature | Desktop |

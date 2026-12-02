@@ -418,7 +418,10 @@ class ContactListsPage(ttk.Frame):
         if not lid:
             return
         if confirm(self, "Delete this list? (Contacts themselves are kept.)"):
-            svc.delete_contact_list(self.app.conn, self.app.user["id"], lid)
+            if svc.delete_contact_list(self.app.conn, self.app.user["id"], lid):
+                info(self, "List deleted.")
+            else:
+                error(self, "List not found.")
             self.refresh()
 
     def add_members(self):
@@ -521,7 +524,10 @@ class TemplatesPage(ttk.Frame):
         if not t:
             return
         if confirm(self, f"Delete template '{t['name']}'?"):
-            svc.delete_template(self.app.conn, self.app.user["id"], t["id"])
+            if svc.delete_template(self.app.conn, self.app.user["id"], t["id"]):
+                info(self, f"Template '{t['name']}' deleted.")
+            else:
+                error(self, "Template not found.")
             self.refresh()
 
     def preview(self):

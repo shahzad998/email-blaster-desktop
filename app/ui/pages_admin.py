@@ -99,7 +99,8 @@ class SmtpServersPage(ttk.Frame):
         if not s:
             return
         if confirm(self, f"Delete SMTP server '{s['label']}'?"):
-            svc.delete_smtp_server(self.app.conn, self.app.user, s["id"])
+            ok, msg = svc.delete_smtp_server(self.app.conn, self.app.user, s["id"])
+            (info if ok else error)(self, msg)
             self.refresh()
 
     def test_server(self):
@@ -228,6 +229,8 @@ class SmtpBackupPage(ttk.Frame):
         if confirm(self, f"Delete backup '{b['label']}'?"):
             if not svc.delete_smtp_backup(self.app.conn, self.app.user, b["id"]):
                 error(self, "Only an admin can delete a backup.")
+            else:
+                info(self, f"Backup '{b['label']}' deleted.")
             self.refresh()
 
     def import_csv(self):

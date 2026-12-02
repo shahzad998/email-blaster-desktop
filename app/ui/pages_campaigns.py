@@ -760,7 +760,10 @@ class CampaignsPage(ttk.Frame):
             if not ids:
                 warn(win, "Select an attachment first.")
                 return
-            svc.delete_attachment(self.app.conn, self.app.user["id"], c["id"], ids[0])
+            if svc.delete_attachment(self.app.conn, self.app.user["id"], c["id"], ids[0]):
+                info(win, "Attachment deleted.")
+            else:
+                error(win, "Attachment not found.")
             reload()
         ttk.Button(btns, text="Add file", command=add).pack(side="left", padx=4)
         ttk.Button(btns, text="Delete selected", command=delete).pack(side="left", padx=4)

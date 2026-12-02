@@ -1410,13 +1410,33 @@ def update_smtp_server(conn, user: dict, server_id, data: dict):
 
 
 def delete_smtp_server(conn, user: dict, server_id):
+    """Web SmtpServerService::delete — plain DELETE, but a deleted server
+    must not stay referenced anywhere: clear it as the preferred server
+    on campaigns and on jobs/recipients/pacing rows (web leaves those
+    dangling; desktop clears them so nothing keeps pointing at a server
+    that no longer exists). Returns (ok, message) so the UI can say
+    what happened — the old bool return was ignored by the UI, so a
+    refused delete looked exactly like a successful one: the row just
+    stayed there with no message at all."""
     row = _row(conn, "SELECT * FROM smtp_servers WHERE id=?", (server_id,))
-    if not row or (user["role"] != "admin" and row["owner_user_id"] != user["id"]):
-        return False
+    if not row:
+        return False, "SMTP server not found."
+    if user["role"] != "admin" and row["owner_user_id"] != user["id"]:
+        return False, "You can only delete your own SMTP servers."
+    conn.execute("UPDATE campaigns SET smtp_server_id=NULL WHERE smtp_server_id=?",
+                 (server_id,))
+    conn.execute("UPDATE email_jobs SET smtp_server_id=NULL WHERE smtp_server_id=?",
+                 (server_id,))
+    conn.execute("UPDATE campaign_recipients SET smtp_server_id=NULL"
+                 " WHERE smtp_server_id=?", (server_id,))
+    conn.execute("DELETE FROM campaign_smtp_pacing WHERE smtp_server_id=?",
+                 (server_id,))
     cur = conn.execute("DELETE FROM smtp_servers WHERE id=?", (server_id,))
     _audit(conn, user["id"], "smtp_server_deleted", "smtp_server", server_id)
     conn.commit()
-    return cur.rowcount > 0
+    if cur.rowcount:
+        return True, f"SMTP server '{row['label']}' deleted."
+    return False, "SMTP server not found."
 
 
 def reactivate_smtp_server(conn, user: dict, server_id):

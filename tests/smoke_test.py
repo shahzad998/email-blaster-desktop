@@ -1143,6 +1143,33 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertEqual(slot, "2026-12-02 12:00:00")
 
     # -- lifecycle ------------------------------------------------------------
+    def test_delete_smtp_server_reports_and_clears_references(self):
+        # "Server delete ni hoty": the old delete returned a bare bool
+        # that the UI ignored, so a refused delete looked exactly like
+        # a successful one — the row just stayed there with no message.
+        sid = self._smtp("S1", "server1@example.com")
+        lid = self._list_with_contacts(emails=("a@example.com",))
+        cid = self._campaign(lid, smtp_server_id=sid)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["smtp_server_id"], sid)
+        ok, msg = svc.delete_smtp_server(self.conn, self.user, sid)
+        self.assertTrue(ok, msg)
+        self.assertIn("deleted", msg)
+        self.assertEqual(svc.list_smtp_servers(self.conn, self.user), [])
+        # No dangling reference: the campaign no longer prefers a
+        # server that does not exist, and starts on the pool instead.
+        self.assertIsNone(svc.get_campaign(self.conn, self.uid, cid)["smtp_server_id"])
+
+    def test_delete_smtp_server_refused_for_other_owner(self):
+        sid = self._smtp("S1", "server1@example.com")
+        ok, msg, user2 = auth.create_user_by_admin(
+            self.conn, self.uid, "Second", "second@example.com", "password123", "user")
+        self.assertTrue(ok, msg)
+        user2 = auth.get_user(self.conn, user2["id"])
+        ok, msg = svc.delete_smtp_server(self.conn, user2, sid)
+        self.assertFalse(ok)
+        self.assertIn("own", msg)
+        self.assertEqual(len(svc.list_smtp_servers(self.conn, self.user)), 1)
+
     def test_pause_and_resume_on_draft_say_why(self):
         # The dead-tap bug: Pause was greyed out on a draft, so tapping
         # did nothing at all. Buttons now stay clickable and the service
