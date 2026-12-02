@@ -232,6 +232,8 @@ class QueueWorker(threading.Thread):
                 conn.execute("UPDATE email_jobs SET status='failed' WHERE id=?",
                              (job["id"],))
                 conn.commit()
+                refresh_campaign_counts(conn, campaign_id)
+                self._emit()
                 failed += 1
                 continue
             recip = dict(recip)
@@ -330,6 +332,10 @@ class QueueWorker(threading.Thread):
                         (attempts, available, error[:2000], job["id"]))
             conn.commit()
             refresh_campaign_counts(conn, campaign_id)
+            # Realtime progress: tell the UI after EVERY mail, so the
+            # bar moves the moment that mail is sent — not only when
+            # the whole wave ends (see run()).
+            self._emit()
             if delay:
                 time.sleep(delay)
         # Web QueueService: if this batch quarantined a server, redistribute
@@ -344,6 +350,15 @@ class QueueWorker(threading.Thread):
         except Exception:
             pass
         return {"processed": len(jobs), "sent": sent, "failed": failed}
+
+    def _emit(self):
+        """Fire the UI event (if any). Guarded — the worker must never
+        crash because a UI callback failed."""
+        if self.on_event:
+            try:
+                self.on_event("worker")
+            except Exception:
+                pass
 
     def _release_processing(self, conn, campaign_id, to_status):
         """QueueService releaseProcessingForWorker — jobs this worker

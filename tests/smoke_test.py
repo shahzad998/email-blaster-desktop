@@ -1504,7 +1504,8 @@ class CampaignProgressTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def _setup_campaign(self, emails=("a@example.com", "b@example.com", "c@example.com")):
+    def _setup_campaign(self, emails=("a@example.com", "b@example.com", "c@example.com"),
+                        batch_size=1):
         ok, msg, _sid = svc.create_smtp_server(self.conn, self.user, {
             "label": "S1", "host": "smtp.example.com", "port": 587,
             "encryption": "tls", "username": "u", "password": "p",
@@ -1519,7 +1520,7 @@ class CampaignProgressTest(unittest.TestCase):
         ok, msg, cid = svc.create_campaign(self.conn, self.uid, {
             "name": "Launch", "subject": "Hi", "sender_name": "Brand",
             "html_body": "<p>Hello</p>", "contact_list_id": lid,
-            "batch_size": 1, "send_interval_seconds": 30})
+            "batch_size": batch_size, "send_interval_seconds": 30})
         self.assertTrue(ok, msg)
         return cid
 
@@ -1552,6 +1553,79 @@ class CampaignProgressTest(unittest.TestCase):
         self.assertEqual(self.page.tile_values["pending"].cget("text"), "2")
         self.assertGreater(float(self.page.progress_bar.cget("value")), 0)
         self.assertIn("33%", self.page.progress_label.cget("text"))
+
+    def test_worker_emits_one_event_per_mail_sent(self):
+        """Realtime progress: the worker must tell the UI after EVERY
+        mail, not only when the whole wave ends — otherwise the bar
+        jumps in chunks instead of moving as mails go out."""
+        cid = self._setup_campaign(batch_size=3)
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        # Batch 3 puts all 3 mails in the first wave, so one pass sends all 3.
+        events = []
+        worker = QueueWorker(self.db, on_event=lambda e: events.append(e),
+                             smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+        worker.run_once()
+        self.assertEqual(len(FakeSMTP.sent), 3)
+        self.assertEqual(len(events), 3)
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class WorkerEventRefreshTest(unittest.TestCase):
+    """The App wires the worker event to a main-thread refresh, so a
+    mail sent in the background thread shows in the workspace at once."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        from app.ui.app import App
+        self.root = tk.Tk()
+        self.root.geometry("1240x800")
+        self.app = App(self.root, self.conn, self.user)
+        # Stop the real worker at once: no queued campaigns exist yet,
+        # so nothing real can be sent; the test drives sends itself.
+        self.app.worker.stop()
+        self.root.update_idletasks()
+        self.root.update()
+
+    def tearDown(self):
+        try:
+            self.app.worker.stop()
+        except Exception:
+            pass
+        self.root.destroy()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_worker_event_refreshes_the_workspace(self):
+        ok, _, lid = svc.create_contact_list(self.conn, self.user["id"], "L")
+        self.assertTrue(ok)
+        ok, _, cid = svc.create_contact(self.conn, self.user["id"], "a@example.com", "A", "B")
+        self.assertTrue(ok)
+        svc.add_members(self.conn, self.user["id"], lid, [cid])
+        ok, msg, camp_id = svc.create_campaign(self.conn, self.user["id"], {
+            "name": "C", "subject": "Hi", "sender_name": "S",
+            "html_body": "<p>x</p>", "contact_list_id": lid})
+        self.assertTrue(ok, msg)
+        self.app.show_page("campaigns")
+        page = self.app.pages["campaigns"]
+        page.selected_id = camp_id
+        page.refresh()
+        self.root.update_idletasks()
+        # Simulate a mail finishing in the background (counts updated
+        # in the DB), then fire the worker event like the real worker.
+        self.conn.execute("UPDATE campaigns SET status='running', total_recipients=1,"
+                          " submitted_count=1, sent_count=1 WHERE id=?", (camp_id,))
+        self.conn.commit()
+        self.app._on_worker_event("worker")
+        self.root.update_idletasks()
+        self.root.update()
+        self.assertEqual(page.tile_values["total"].cget("text"), "1")
+        self.assertEqual(page.tile_values["submitted"].cget("text"), "1")
+        self.assertGreater(float(page.progress_bar.cget("value")), 0)
 
 
 @unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
