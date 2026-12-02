@@ -1,11 +1,10 @@
 """Main window — sidebar navigation in the web sidebar's exact order.
 
-Web sidebar groups: Overview > Dashboard; Campaigns > Campaign Workspace,
-Campaign History; Audience > Contacts, Contact Lists; Content > Email
-Templates; Administration > SMTP Backup / Contribute SMTP, SMTP Servers
-(only if can_manage_smtp), Users (admin only). Analytics (web placeholder
-page) is shown as its own group here since the desktop implements it
-from local data. The worker thread starts on login and stops on exit.
+The sidebar lists the pages in the web order (Dashboard, Campaign
+Workspace, Contacts, Contact Lists, Email Templates, Analytics, SMTP
+Backup / Contribute SMTP, SMTP Servers, Users, Settings, Status) with
+no section headings and no focus border on the selected item. The
+worker thread starts on login and stops on exit.
 """
 from __future__ import annotations
 
@@ -68,26 +67,30 @@ class App:
             ("Administration", self._admin_items()),
             ("System", [("status", "Status", StatusPage)]),
         ]
-        for group, items in groups:
+        for group_index, (group, items) in enumerate(groups):
             if not items:
                 continue
-            tk.Label(sidebar, text=group.upper(), bg="#f8f8fb", fg=self.pal["muted"],
-                     font=("Segoe UI", 8, "bold")).pack(
-                         anchor="w", padx=18, pady=(12, 4))
+            if group_index:
+                # No section headings in the sidebar — just a small gap
+                # between the groups so the list still reads in groups.
+                tk.Frame(sidebar, height=10, bg="#f8f8fb").pack(fill="x")
             for key, label, cls in items:
                 page = cls(container, self)
                 page.pack(fill="both", expand=True)
                 page.pack_forget()
                 self.pages[key] = page
+                # takefocus=0: a clicked sidebar button must never take
+                # keyboard focus, or the theme draws a dashed border
+                # around the selected item.
                 btn = ttk.Button(sidebar, text=label,
-                                 style="Sidebar.TButton",
+                                 style="Sidebar.TButton", takefocus=0,
                                  command=lambda k=key: self.show_page(k))
                 btn.pack(fill="x", padx=10, pady=1)
                 self.buttons[key] = btn
         tk.Label(sidebar, text="Worker running  ·  Local database",
                  bg="#f8f8fb", fg=self.pal["muted"], font=("Segoe UI", 8)).pack(
                      side="bottom", anchor="w", padx=18, pady=(0, 8))
-        ttk.Button(sidebar, text="Log out", style="Sidebar.TButton",
+        ttk.Button(sidebar, text="Log out", style="Sidebar.TButton", takefocus=0,
                    command=self.logout).pack(side="bottom", fill="x", padx=10, pady=10)
         self.current = None
         self.show_page("dashboard")

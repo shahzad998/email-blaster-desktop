@@ -1716,6 +1716,59 @@ class WorkerEventRefreshTest(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class SidebarTest(unittest.TestCase):
+    """Sidebar has no section headings and no focus border on the
+    selected item — the menu is just the page list, in web order."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        from app.ui.app import App
+        self.root = tk.Tk()
+        self.root.geometry("1240x800")
+        self.app = App(self.root, self.conn, self.user)
+        self.app.worker.stop()
+        self.root.update_idletasks()
+        self.root.update()
+
+    def tearDown(self):
+        try:
+            self.app.worker.stop()
+        except Exception:
+            pass
+        self.root.destroy()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_no_section_headings_in_sidebar(self):
+        headings = {"OVERVIEW", "CAMPAIGNS", "AUDIENCE", "CONTENT",
+                    "INSIGHTS", "ADMINISTRATION", "SYSTEM"}
+        sidebar = self.app.buttons["dashboard"].master
+        texts = [w.cget("text") for w in sidebar.winfo_children()
+                 if isinstance(w, tk.Label)]
+        self.assertFalse(headings & set(texts), f"headings still shown: {headings & set(texts)}")
+
+    def test_all_pages_still_listed_in_web_order(self):
+        self.assertEqual(list(self.app.buttons), [
+            "dashboard", "campaigns", "contacts", "lists", "templates",
+            "analytics", "smtp_backup", "smtp", "users", "settings", "status"])
+
+    def test_selected_item_takes_no_focus_and_shows_no_border(self):
+        for btn in self.app.buttons.values():
+            self.assertFalse(btn.cget("takefocus"))
+        self.app.show_page("campaigns")
+        self.root.update_idletasks()
+        self.root.update()
+        # Clicking a sidebar item must not give it keyboard focus —
+        # focus is what draws the dashed border around the selection.
+        focused = self.root.focus_get()
+        self.assertNotIn(focused, list(self.app.buttons.values()))
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
 class PageLayoutTest(unittest.TestCase):
     """Layout regression: a tree packed with expand=True collapses
     every button bar / workspace packed after it to 1 px, so the
