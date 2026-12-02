@@ -1,8 +1,10 @@
-# Email Blaster (Desktop)
+# Email Blaster
 
-Desktop version of the MailerPro / Email Blaster web app (PHP + MySQL).
-Python, standard library only: tkinter GUI, SQLite database, smtplib
-sending, in-process background worker.
+A desktop bulk email sender for Windows. Manage contacts and lists,
+write reusable templates, and send campaigns to whole lists through
+your own SMTP servers, with live progress and per-campaign analytics.
+Built with Python, standard library only: tkinter GUI, SQLite database,
+smtplib sending, in-process background worker.
 
 ## Requirements
 
