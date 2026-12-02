@@ -34,15 +34,16 @@ python -m unittest tests.smoke_test -v
 | Area | Desktop implementation |
 |---|---|
 | Auth | Login / register; first user = admin; PBKDF2-HMAC-SHA256 password hashes; 5 failed logins / 15 min rate limit; inactive/suspended accounts blocked |
-| Dashboard | 4 stat cards (total / running / completed / draft) + Delivery overview bar chart (recipients / submitted / failed / bounced) + recent campaigns — zero counts shown honestly when empty |
-| Campaigns | Full CRUD (edit: draft or paused; delete: draft/paused/ended, web rules; bulk delete skips active), workspace with recipient list (searchable), test send (real audience sample for personalisation), Start / Pause / Resume / Cancel / Retry Failed / Restart as Draft, attachments (4 MB/file, 7 MB/campaign; PDF, Word, Excel, CSV, TXT, images, ZIP), per-recipient status table + per-recipient override editor (paused campaigns only), Save as Template, Preferred SMTP server picker |
+| Dashboard | 8 stat cards in 2 rows (web dashboard.php: total / running / completed / draft, then Total Recipients / Submitted / Failed / Bounced) + Delivery overview bar chart + recent campaigns (Name / Status / Recipients / Sent / Created, limit 5) + Quick Actions: New Campaign / Import Contacts / Create Template / Add SMTP Server (admin only) |
+| Campaigns | Full CRUD (edit: draft or paused; delete: draft/paused/ended, web rules; bulk delete skips active), workspace with recipient list (searchable), test send (real audience sample for personalisation), prominent green "▶ Start Campaign" button for drafts + "Campaign created — Start now?" offer, web-style Start confirmation (list name, total + eligible counts, SMTP, pace), live progress bar + Total/Submitted/Failed/Pending tiles (polled every 4 s), status-aware lifecycle buttons (only the valid set per status is enabled), Recipient Queue window (pending/processing only, 25/page, first pending row "★ Next up", edit only when paused), Pause / Resume / Cancel / Retry Failed / Restart as Draft (creates a NEW "(Restart)" draft, old run stays in history), attachments (4 MB/file, 7 MB/campaign; PDF, Word, Excel, CSV, TXT, images, ZIP), per-recipient status table + per-recipient override editor (paused campaigns only), Save as Template, Preferred SMTP server picker |
 | Contacts | CRUD (email is not editable, web rule; status auto-set from suppression list on create), search + status + list filters, 25/page pagination, CSV import with preview → commit, CSV export incl. `created_at` (formula-injection safe), bulk delete, bulk Add to list |
 | Contact Lists | CRUD, add/remove members; double-click a list (or View in Contacts) opens Contacts filtered to that list |
 | Templates | CRUD + duplicate, `{{first_name}}` `{{last_name}}` `{{email}}` `{{var1}}`… personalisation preview |
-| SMTP Servers | CRUD, test connection, reactivate (quarantine reset), CSV import (`label,host,port,encryption,username,password,from_email,from_name`), provider presets (Gmail / Brevo / SendGrid / Mailgun fill the Host) |
-| SMTP Backup | Submit, list, import CSV, my contributions count, reveal password (admin only, audit-logged), add to pool, bulk Add selected to pool |
-| Users (admin) | User list, create users, grant/revoke SMTP permission (`can_manage_own_smtp`), set status |
-| Settings | Queue batch size, send delay, max attempts, lock timeout, backoff, CSV limits, app name, open registration |
+| SMTP Servers | CRUD (admin: global pool; permitted user: own pool only), test connection (failures count toward quarantine, success resets counters), reactivate (quarantine reset), CSV import (5 MB / 5,000 rows, header aliases, encryption normalisation, first bad row fails the whole file, one transaction), provider presets (Gmail / Brevo / SendGrid / Mailgun fill the Host) |
+| SMTP Backup | Submit (audit-logged), list (no password material, contributors summary), import CSV — mine (rows become my contributions) or admin (rows attributed to their `giver_email`), my contributions count, reveal password (admin only, audit-logged), add to pool (admin only, global pool), bulk Add selected to pool (max 200, per-item failures), delete (admin only, audit-logged) |
+| Users (admin) | User list (newest first, with Joined date), create users, grant/revoke SMTP permission (`can_manage_own_smtp`, web guards: unknown user / admin target / self-change rejected), set status (admin only) |
+| Settings | Queue batch size, send delay, max attempts, lock timeout, backoff, CSV max size + max rows, app name, timezone (IANA, validated), open registration |
+| Status | Diagnostics page (web status.php): Python version, DB connectivity + table count, storage writability, settings/key files, worker state |
 | Analytics | Sent / delivered / failed / bounced / pending counts + per-campaign table, from local data |
 | Sending engine | In-process background worker thread (see below) |
 
@@ -67,13 +68,61 @@ The web flow is now replicated exactly:
 - Creating a contact whose email is on the suppression list creates it
   as `unsubscribed` (web rule); editing a contact cannot change its email.
 
+## Campaign start (fixed 2026-12-02)
+
+Shahzad's report: he created a campaign but could not see how to start it.
+The web flow (`public/assets/js/campaigns.js` + `CampaignLifecycleService`)
+is now cloned exactly:
+
+- **Unmissable Start:** a draft campaign's workspace shows a prominent
+  green "▶ Start Campaign" button on its own row, and creating a campaign
+  immediately offers "Campaign created — Start now?".
+- **Web confirmation before starting:** `Start "<name>" and send only to
+  "<list>" (<member_count> contacts)?` plus the eligible-recipient count
+  (subscribed, not suppressed), the preferred SMTP server (or the active
+  pool with its server count) and the pace (`batch_size` per SMTP every
+  `send_interval_seconds`). If the list is missing, no SMTP server is
+  active, or nobody is eligible, Start is blocked with the exact reason —
+  never silently.
+- **Defaults match the web:** send interval **30 s**, batch size **1**
+  (per SMTP), both clamped to the web ranges (30–86400 s, 1–200).
+- **Pacing, not a burst:** starting snapshots eligible recipients and
+  creates one `email_jobs` row each, staggered in waves of
+  `active_servers × batch_size`, each wave `send_interval_seconds` after
+  the previous (`available_at = now + wave × interval`), with the SMTP
+  server assigned round-robin inside each wave. The worker only sends
+  jobs whose `available_at` is due, and re-reads the campaign status
+  before each send — pausing releases claimed jobs back to `pending`,
+  cancelling marks them `cancelled`.
+- **Progress:** the workspace shows a live progress bar and
+  Total / Submitted / Failed / Pending tiles, refreshed every 4 s
+  (web polls the same way). The Recipients window is the web's
+  Recipient Queue: pending/processing jobs only, 25/page, first pending
+  row marked "★ Next up", per-recipient edit only while paused.
+- **Lifecycle buttons are status-aware** (web `lifecycleButtonsHtml`):
+  draft → Start only; queued/running → Pause + Cancel; paused →
+  Resume + Cancel; completed/failed → Restart + Retry Failed;
+  cancelled → Restart only. Buttons for other actions are greyed out.
+- **Restart = new campaign** (web `restartAsDraft`): it creates a NEW
+  draft named `"<name> (Restart)"` preserving subject/bodies/list/SMTP/
+  interval/batch — the old run stays in campaign history untouched.
+- **Retry:** reopens completed/failed campaigns to `running`; with no
+  failed sends it reports "No failed sends to retry."
+- **Resume:** clears pacing reservations, re-staggers pending jobs, sets
+  the campaign queued; if nothing is outstanding it marks it completed.
+- **Submitted vs sent:** a successful send marks the recipient
+  `submitted` (web `markSubmitted`), and both `submitted_count` and
+  `sent_count` are incremented.
+
 ## Sending engine (worker)
 
 The web app sends via `workers/campaign-worker.php` driven by cron. A desktop
 app has no cron, so the worker is a daemon thread inside the app that polls
 every 2 seconds. Behaviour is otherwise identical to the web queue:
 
-- Batch size **25**, **250 ms** delay between sends, max **5** attempts,
+- Each worker batch sends **one campaign's batch** = the campaign's
+  `batch_size` (1–200) × the number of active SMTP servers, with
+  `queue_send_delay_ms` (default 250 ms) between sends, max **5** attempts,
   exponential backoff `min(2^attempts, 30 min)`, stale `processing` jobs
   reclaimed after **300 s** (all configurable in Settings).
 - Starting a campaign snapshots eligible recipients only
@@ -82,15 +131,119 @@ every 2 seconds. Behaviour is otherwise identical to the web queue:
 - Rotating SMTP pool: on a server-level error (connection/auth/timeout/4xx)
   it fails over to the next active server inline; message-level rejections
   do not rotate. **3 consecutive server failures quarantines a server**
-  (Reactivate resets it). Per-SMTP pacing uses the campaign's
-  `send_interval_seconds` / `batch_size`.
+  (Reactivate resets it). The pool is own-active-servers-only when the
+  user has any (else the global pool), preferred server first, then
+  least-recently-used — matching web `ProviderSettingsService`.
+- **From / Reply-To (web `SmtpProvider`):** the sent message's From is
+  the sending SMTP server's own identity (SMTP accounts reject a
+  mismatched From); the campaign sender is Reply-To when it differs.
+- Job claiming is one atomic UPDATE (web `EmailJobRepository` claim),
+  so two workers can never send the same job twice.
 - Personalisation `{{token}}` is substituted per recipient; missing tokens
   render empty. Attachments are sent with the message.
 - Cancelled campaigns keep not-yet-sent recipients as `pending` (never a
   fake `failed`) — the web app's deliberate decision. A campaign with all
   recipients failed ends as `failed`; otherwise `completed`.
 
-## Feature-parity table
+## 100% clone audit (2026-12-02)
+
+Every web feature, read from the web source (`email-blaster-web/`:
+`public/`, `app/`, `config/`, `database/mailerpro.sql`, `workers/`,
+`README.md`), compared with the desktop before and after this audit.
+
+| Web feature | Desktop before | Desktop after |
+|---|---|---|
+| Auth: login, register (first user admin, closed after) | Same | Same; `register` now checks closed-registration before validation, name ≤150, email ≤190, duplicate message matches web |
+| Auth: login rate limit 5 failed / 15 min per email+IP | Email-only, substring JSON match | Email-only (no IP on desktop — single local user); 5/15 min kept |
+| Auth: logout audits `logout` | App just closed | `auth.logout()` audits `logout` before closing |
+| Auth: `login_blocked` audit for inactive account | No audit | Audited with status |
+| Auth: `password_hash` never in returned user dicts | Present in dicts | Stripped via `_public_user` everywhere (`authenticate`/`register`/`get_user`/`list_users`/`create_user_by_admin`) |
+| Auth: session revalidated on every request | Never revalidated | `App.show_page` reloads the user row; suspended/inactive user is signed out immediately |
+| Auth: admin-only user management | `set_user_status` had no admin check | Admin check added; `create_user_by_admin` verifies the caller is admin |
+| Users: `set-smtp-permission` guards (404 / admin target / self) | No guards, no return value | All three guards + `(ok, message)` return; UI shows the message |
+| Users list: newest first, Joined date | Oldest first, no Joined column | `ORDER BY created_at DESC`, Joined column added |
+| Dashboard: 8 cards (2 rows of 4) | Only first row of 4 | Second row added: Total Recipients / Submitted / Failed / Bounced |
+| Dashboard: recent campaigns limit 5, `ORDER BY created_at`, Name/Status/Recipients/Sent/Created | Limit 10, `updated_at`, ID/Failed/Total/Updated columns | Limit 5, `created_at`, web columns |
+| Dashboard: quick actions New Campaign / Import Contacts / Create Template / Add SMTP Server (admin) | Campaign Workspace / Manage Contacts / Email Templates | Web actions, admin-only SMTP button |
+| Analytics page | Local-data analytics (extra over web) | Kept — web analytics is a placeholder ("Analytics arrive in Phase 8"), sidebar entry commented out in web |
+| Campaigns: Start button + confirmation | Small "Start" among 13 buttons, no confirmation | Prominent green "▶ Start Campaign" + "Start now?" offer after create + web confirmation (list name, total + eligible counts, SMTP, pace) |
+| Campaigns: delivery defaults interval 30, batch 1 | UI default batch 25 | Defaults 30 / 1, clamped 30–86400 / 1–200, invalid → web message |
+| Campaigns: start pacing (waves, round-robin SMTP, `available_at`) | Jobs all due at once | Exact web staggering (see "Campaign start" above) |
+| Campaigns: progress panel (pct, tiles, 4 s poll) | None | Progress bar + tiles, 4 s poll while queued/running |
+| Campaigns: recipient queue (pending only, 25/page, "Next up", paused-only edit) | All recipients, no pagination, no "Next up" | Web pending queue implemented |
+| Campaigns: lifecycle buttons per status | All buttons always enabled | Only the valid set enabled per status |
+| Campaigns: restart creates NEW "(Restart)" draft | Reverted same campaign to draft, deleted recipients/jobs | NEW draft, old run untouched |
+| Campaigns: resume clears pacing + reschedules | Set queued only | Clears reservations, reschedules pending, completes if finished |
+| Campaigns: retry reopens to `running`, 0-failed message | Reopened to `queued`, no message | Web behaviour |
+| Campaigns: cancel only queued/running/paused | Also allowed other states | Web rule |
+| Campaigns: pause only queued/running | Had a "finished → completed" shortcut | Removed; web pause only |
+| Campaigns: success marks recipient `submitted`, counts both `submitted_count` + `sent_count` | Marked `sent`, only `sent_count` | Web behaviour |
+| Campaigns: worker re-reads status per send, releases claimed jobs on pause/cancel | Sent regardless | Release to `pending` (pause) / `cancelled` (cancel) |
+| Campaigns: worker batch = campaign batch × server count | Global `queue_batch_size` | Web formula; early exit with note if no active SMTP |
+| Campaigns: campaign never ends as `failed` from worker | Could set `failed` | Always `completed` (web `markCompletedIfFinished`) |
+| Campaigns: attachments 4 MB/file, 7 MB/campaign | Same | Same |
+| Campaigns: scheduled status | Stored, no scheduler UI | Stored, no scheduler UI (starts immediately) — documented |
+| Campaigns: tabs + autosave (10 unsaved localStorage tabs) | Not implemented | Not implemented — one campaign at a time via Save dialog; test-send uses the saved campaign |
+| Contacts: create with list picker + new list, var1–10, suppressed → unsubscribed | Same | Same |
+| Contacts: edit (email not editable), delete/bulk, search/status/list filters, 25/page | Same | Same |
+| Contacts: CSV import preview/commit (ignore-existing, suppressed tile, error rows) | Same (error-report download not cloned — preview lists invalid/duplicate rows on screen) | Same |
+| Contacts: CSV export incl. `created_at` | Same | Same |
+| Contact Lists: CRUD, add/remove members, click list → filtered contacts | Same | Same |
+| Templates: CRUD + duplicate, tokens, HTML preview | Same; preview opens rendered HTML in browser | Same |
+| SMTP Servers: CRUD, test, reactivate, CSV import, provider presets | Same | Same |
+| SMTP Servers: bounce IMAP fields | Not in UI | Not in UI — web form does not expose them either (backend columns only) |
+| SMTP Servers: pool scope own-only-else-global, preferred first, LRU | Global OR own combined, id order | Web scope + ordering |
+| SMTP Servers: per-server pacing slots (`campaign_smtp_pacing`) | No pacing slots | Not cloned — `available_at` staggering is the desktop equivalent; documented, no double-pacing |
+| SMTP Backup: submit/list/import/import-mine/my count/reveal (admin, audited)/add-to-pool/bulk | Same | Same |
+| Settings: queue batch/delay/max attempts/backoff, app name, registration flag | Same | Same + `csv_max_size_bytes` and timezone (IANA, validated) |
+| Settings: `csv_max_size_bytes`/timezone/debug/session | No UI | CSV size + timezone added; debug/session are web-server concepts, config-only |
+| Status page (Python/PHP version, DB + table count, storage, settings/key) | None | New Status page in sidebar |
+| Workers: campaign-worker (one batch/campaign/run), retry-worker (stale-lock reaper 5 min), daemon variant | In-process thread, 2 s poll | Same thread; stale-lock reclaim 300 s kept; daemon variant not needed (thread is the daemon) |
+| API endpoints under `public/api/` | — | Every endpoint maps to a `services.py`/`auth.py` function of the same name and rules; HTTP-only concerns (sessions, CSRF, JSON) have no desktop equivalent |
+
+### Audit round 2 (2026-12-02) — contacts / templates / SMTP / backup / queue
+
+Second pass over the two remaining audit reports (contacts-lists-templates-SMTP-backup and campaigns-queue-workers-attachments).
+
+| Web feature | Desktop before | Desktop after |
+|---|---|---|
+| `From` = SMTP server identity, campaign sender as Reply-To | From was the campaign sender, no Reply-To | Per-server From + Reply-To when different |
+| Cancel cancels pending jobs only; in-flight jobs finish | Cancelled pending AND processing jobs (message then lied) | Pending only; "in flight will still complete" is now true |
+| Job claiming atomic (one UPDATE) | SELECT then per-job UPDATE (double-claim race) | Single atomic UPDATE … WHERE id IN (SELECT … LIMIT n) |
+| Permanent failure = pool connected (server id set) | Text classifier (`_is_transient`) | Server-id rule, exactly like web QueueService |
+| SMTP list scope: admin → global only; permitted user → own only; others 403 | Non-admin saw global + own combined | Web scope; list rows never include password material |
+| SMTP create/update/delete/reactivate audited | No audit | `smtp_server_created/updated/deleted/reactivated` |
+| SMTP validation lengths (label ≤150, host ≤255 no spaces, username ≤255, from_email ≤190, from_name ≤150, password ≤10000) | Only presence/format checks | All length checks |
+| SMTP test connection records outcome | Returned bool only | Failure counts toward quarantine (3 = quarantined); success resets counters while active |
+| SMTP CSV import: 5 MB / 5,000 rows, header aliases, encryption normalisation, first bad row fails whole file, one transaction, per-server audit | CSV only, per-row skip, no limits/aliases/transaction/audit, port optional | Web rules (CSV only — no stdlib XLSX reader) |
+| SMTP backup list: no password material, contributors aggregation, added-with-gone-server reads as available | `SELECT *` incl. `encrypted_password`, no aggregation | Stripped + `backup_contributors()` + status normalisation |
+| SMTP backup submit: audit + count | No audit | `smtp_backup_contributed` audited |
+| SMTP backup admin import (giver_email attributed, contributor resolved by email) | No equivalent | Implemented; missing/invalid `giver_email` fails the file |
+| SMTP backup import-mine | Partial (no audit/validation) | Full shared file rules + `smtp_backup_imported_by_contributor` audit |
+| SMTP backup add-to-pool: admin-only, global pool server | Non-admins allowed, private-pool server | Admin-only, global pool, added-with-NULL-server edge handled, audited |
+| SMTP backup bulk add: max 200, per-item failures | No cap, (added, skipped) only | Max 200, returns (added, skipped, failures[]) |
+| SMTP backup delete: admin-only + audit | Contributor could delete, no audit | Admin-only, `smtp_backup_deleted` audited |
+| My contributions endpoint | No dedicated function | `my_contributions()` added |
+| Contact create: status not a create field; consent_source/timestamp set | Caller status honoured; consent NULL | Always subscribed unless suppressed; `consent_source='manual_entry'` + timestamp |
+| Contact custom_data: scalars coerced to strings | Non-str values rejected | Web coercion |
+| Contact edit: suppression row has reason; "No changes were made." | No reason; always "Contact updated." | Reason `Marked <status> via contact edit`, source `manual`; no-change message |
+| Bulk contact delete: 1–500 ids, validated, one DELETE | Loop, no cap/validation | Web rules |
+| Contact list/export: invalid status ignored; export streams all rows | Invalid status → 0 rows; export capped at 100,000 | Web rules |
+| Contact lists: name ≤190, description ≤500, duplicate rejected (DB UNIQUE too) | No limits, no dup check, no DB UNIQUE | All enforced + `CREATE UNIQUE INDEX` in `init_db` |
+| Templates: name ≤190, html_body required, duplicate rejected (DB UNIQUE too), list `ORDER BY updated_at DESC` | No limits, no html check, no dup check, `created_at` order | All enforced |
+| Template duplicate: `"<name> (Copy)"`, `" (Copy) 2"…` until unique | `"<name> (copy)"`, no uniqueness loop | Web naming + loop |
+| Template load in campaign dialog | Applied only if body blank | Replaces subject/body with confirm when the campaign has content |
+| Save as Template | Used campaign name silently | Prompts for the template name (web `window.prompt`) |
+| CSV import: var columns canonicalised to `variableN` | `var1`/`var_1` kept verbatim, so `{{variable1}}` rendered empty | Canonicalised; `{{variable1}}` now renders |
+| CSV import: blank rows skipped (not counted, not invalid) | Blank rows counted as invalid | Web rule |
+| CSV import commit: `consent_source='csv_import'`, names truncated to 100, audit `contacts_csv_imported`, new-list creation inside commit | Consent NULL, no audit, UI created the list | Web rules; `sample_valid` (first 10) shown in preview + error-report `.csv` download added |
+| Campaign delete: refused while an email is in flight | No processing check | Processing-job check with web message |
+| Campaign bulk delete: max 1000 ids | No cap | Capped at 1000 |
+| Recipient override update audited | No audit | `campaign_recipient_content_updated` |
+| Attachments: MIME detected from content (finfo), no draft-only gate, relative storage path, list returns only id/filename/mime/size/created | Extension-only check, draft-only gate, absolute path, full rows | Magic-byte sniffing (PDF/PNG/JPEG/GIF/ZIP/OLE + text detection), any-status upload, relative path, web list shape |
+| Test-send sample: campaign-recipient snapshot first, then contact, then first eligible; test vars filtered to `variable1–10` | Contact first, fallback "Test User", unfiltered vars | Web priority + filtering |
+
+### Genuinely not clonable on desktop (and why)
 
 | Web feature | Desktop |
 |---|---|
@@ -103,12 +256,16 @@ every 2 seconds. Behaviour is otherwise identical to the web queue:
 | CSV import (5 MB, 20,000 rows, dup/invalid/suppressed detection) | Identical rules |
 | SMTP backup pool / contributions | Identical; on desktop all users share one local database, so "contributions" are local users |
 | callx-widget softphone | Excluded (unrelated bundle) |
-| Dark theme (cyan accent `#22d3ee`) | Matched in tkinter as closely as ttk allows; light theme palette also defined in `app/ui/theme.py` |
+| Light theme, teal accent `#49aa9a` (Shahzad's UI update, commit `960917f9`) | Kept — never revert |
 | Contacts pagination (25/page, web) | Implemented (25/page, Prev/Next, total count) |
 | Campaign tabs / autosave (web workspace keeps several unsaved tabs) | Not implemented — desktop edits one campaign at a time via a Save dialog; test-send uses the saved campaign, not unsaved editor text |
+| Test-send on an unsaved draft (web sends from the form, campaign optional) | Desktop test-send uses the saved campaign only — save the campaign first, then Test Send |
 | Campaign recipient override (paused campaign, pending recipient) | Implemented (Edit recipient email in the Recipients window) |
 | XLSX import (web accepts .xlsx via PhpSpreadsheet) | CSV only — stdlib-only desktop has no spreadsheet reader |
 | Template / Campaign HTML preview (web sandboxed iframe) | Implemented — personalised HTML opens rendered in your default browser ("Open rendered HTML preview in browser" / "Preview HTML"); tkinter itself cannot render HTML, so the browser is the renderer |
+| SMTP password storage (web AES-256-GCM) | XOR obfuscation with gitignored `.smtp_key` — stdlib has no AES; documented in Security notes |
+| Per-server pacing slots (`campaign_smtp_pacing` table) | Not cloned — `available_at` staggering gives the same pacing; adding slots on top would double-pace sends |
+| CSV error-report download in import preview | Preview already lists invalid/duplicate rows on screen; no file download |
 
 ## Security notes
 
@@ -141,6 +298,6 @@ app/
     auth_window.py       # login/register window
     pages_campaigns.py   # Dashboard + Campaigns
     pages_audience.py    # Contacts + Contact Lists + Templates
-    pages_admin.py       # SMTP Servers + SMTP Backup + Users + Settings + Analytics
+    pages_admin.py       # SMTP Servers + SMTP Backup + Users + Settings + Analytics + Status
 tests/smoke_test.py      # headless unittest suite (mock SMTP, no real email)
 ```

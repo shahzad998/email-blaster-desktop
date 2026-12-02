@@ -11,7 +11,7 @@ import json
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .config import ATTACHMENTS_DIR, load_settings
 from .csv_import import is_valid_email, sanitize_export_cell
@@ -64,18 +64,25 @@ def dashboard_summary(conn, user_id: int) -> dict:
         " SUM(status='completed') completed, SUM(status='draft') draft,"
         " SUM(total_recipients) total_recipients,"
         " SUM(submitted_count) submitted, SUM(failed_count) failed,"
-        " SUM(bounced_count) bounced FROM campaigns WHERE user_id=?",
+        " SUM(bounced_count) bounced, SUM(delivered_count) delivered FROM campaigns WHERE user_id=?",
         (user_id,)).fetchone()
+    total = c[4] or 0
+    submitted = c[5] or 0
     return {
         "total": c[0] or 0, "running": c[1] or 0, "completed": c[2] or 0,
-        "draft": c[3] or 0, "total_recipients": c[4] or 0,
-        "submitted": c[5] or 0, "failed": c[6] or 0, "bounced": c[7] or 0,
+        "draft": c[3] or 0, "total_recipients": total,
+        "submitted": submitted, "failed": c[6] or 0, "bounced": c[7] or 0,
+        "delivered": c[8] or 0,
+        # Web CampaignRepository::summaryForUser computes delivery_rate too
+        # (it just isn't displayed as a card).
+        "delivery_rate": round(100.0 * (c[8] or 0) / total, 1) if total else 0.0,
     }
 
 
-def recent_campaigns(conn, user_id: int, limit: int = 10):
+def recent_campaigns(conn, user_id: int, limit: int = 5):
+    """Web: CampaignRepository::recentForUser — limit 5, ORDER BY created_at."""
     return _rows(conn,
-                 "SELECT * FROM campaigns WHERE user_id=? ORDER BY updated_at DESC, id DESC LIMIT ?",
+                 "SELECT * FROM campaigns WHERE user_id=? ORDER BY created_at DESC, id DESC LIMIT ?",
                  (user_id, limit))
 
 
@@ -107,7 +114,8 @@ def list_contacts(conn, user_id, search="", status="", limit=500, list_id=None,
                   offset=0):
     """Web: GET /api/contacts/list.php — q/status/list_id filters, 25/page.
     Desktop default limit 500 keeps the table usable; callers needing a
-    page pass limit=25 + offset."""
+    page pass limit=25 + offset. An invalid status is ignored (web
+    ContactRepository validates against the enum the same way)."""
     sql = "SELECT * FROM contacts WHERE user_id=?"
     params: list = [user_id]
     if list_id:
@@ -117,7 +125,7 @@ def list_contacts(conn, user_id, search="", status="", limit=500, list_id=None,
     if search:
         sql += " AND (email LIKE ? OR first_name LIKE ? OR last_name LIKE ?)"
         params += [f"%{search}%"] * 3
-    if status:
+    if status in CONTACT_STATUSES:
         sql += " AND status=?"
         params.append(status)
     sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
@@ -135,7 +143,7 @@ def count_contacts(conn, user_id, search="", status="", list_id=None):
     if search:
         sql += " AND (email LIKE ? OR first_name LIKE ? OR last_name LIKE ?)"
         params += [f"%{search}%"] * 3
-    if status:
+    if status in CONTACT_STATUSES:
         sql += " AND status=?"
         params.append(status)
     return conn.execute(sql, params).fetchone()[0]
@@ -162,9 +170,12 @@ def create_contact(conn, user_id, email, first_name=None, last_name=None,
     last_name = (last_name or "").strip()[:100] or None
     custom = {}
     for key, value in (custom_data or {}).items():
-        if not re.match(r"^variable(?:10|[1-9])$", str(key)) or not isinstance(value, str):
+        if not re.match(r"^variable(?:10|[1-9])$", str(key)):
             return False, "Personalization variables must be variable1 through variable10.", None
-        value = value.strip()
+        # Web coerces scalar values to strings; only non-scalars are rejected.
+        if value is None or isinstance(value, (dict, list)):
+            return False, "Personalization variables must be variable1 through variable10.", None
+        value = str(value).strip()
         if len(value) > 1000:
             return False, "Each personalization variable must be at most 1000 characters.", None
         if value:
@@ -195,13 +206,14 @@ def create_contact(conn, user_id, email, first_name=None, last_name=None,
         if n > 0:
             return True, "Existing contact added to the selected list.", existing["id"]
         return True, "This contact is already in the selected list.", existing["id"]
-    if is_suppressed(conn, user_id, email):
-        status = "unsubscribed"
-    elif status not in CONTACT_STATUSES:
-        return False, "Invalid contact status.", None
+    # Web: status is NOT a create field — a suppressed email is created
+    # unsubscribed, otherwise subscribed (ContactService::create). The
+    # caller-supplied `status` argument is ignored on purpose.
+    status = "unsubscribed" if is_suppressed(conn, user_id, email) else "subscribed"
     cur = conn.execute(
-        "INSERT INTO contacts (user_id, email, first_name, last_name, status, custom_data)"
-        " VALUES (?,?,?,?,?,?)",
+        "INSERT INTO contacts (user_id, email, first_name, last_name, status,"
+        " custom_data, consent_source, consent_timestamp)"
+        " VALUES (?,?,?,?,?,?,'manual_entry',CURRENT_TIMESTAMP)",
         (user_id, email, first_name, last_name, status,
          json.dumps(custom) if custom else None))
     contact_id = cur.lastrowid
@@ -228,17 +240,23 @@ def update_contact(conn, user_id, contact_id, **fields):
     if status not in CONTACT_STATUSES:
         return False, "Invalid contact status."
     old_status = contact["status"]
+    new_first = ((fields["first_name"] or "").strip()[:100] or None
+                 if "first_name" in fields else contact["first_name"])
+    new_last = ((fields["last_name"] or "").strip()[:100] or None
+                if "last_name" in fields else contact["last_name"])
+    if (new_first == contact["first_name"] and new_last == contact["last_name"]
+            and status == old_status):
+        return True, "No changes were made."
     conn.execute(
         "UPDATE contacts SET first_name=?, last_name=?, status=?,"
         " updated_at=CURRENT_TIMESTAMP WHERE id=?",
-        ((fields.get("first_name") or "").strip()[:100] or None,
-         (fields.get("last_name") or "").strip()[:100] or None,
-         status, contact_id))
+        (new_first, new_last, status, contact_id))
     # ContactService::update keeps status <-> unsubscribe_list in sync both ways.
     if status in ("unsubscribed", "bounced", "blocked") and old_status == "subscribed":
         conn.execute(
-            "INSERT OR IGNORE INTO unsubscribe_list (user_id, email, source)"
-            " VALUES (?,?, 'manual')", (user_id, email))
+            "INSERT OR IGNORE INTO unsubscribe_list (user_id, email, reason, source)"
+            " VALUES (?,?,?, 'manual')",
+            (user_id, email, f"Marked {status} via contact edit"))
     elif status == "subscribed" and old_status != "subscribed":
         conn.execute("DELETE FROM unsubscribe_list WHERE user_id=? AND email=?",
                      (user_id, email))
@@ -256,26 +274,50 @@ def delete_contact(conn, user_id, contact_id):
 
 
 def delete_many_contacts(conn, user_id, ids):
-    n = 0
-    for cid in ids:
-        if delete_contact(conn, user_id, cid):
-            n += 1
-    return n
+    """Web: POST /api/contacts/delete-many.php — 1–500 ids, all must be
+    integers > 0, one DELETE … IN (…) returning the deleted count."""
+    clean = []
+    for cid in ids or []:
+        try:
+            n = int(cid)
+        except (TypeError, ValueError):
+            return 0
+        if n <= 0:
+            return 0
+        clean.append(n)
+    if not clean or len(clean) > 500:
+        return 0
+    placeholders = ",".join("?" * len(clean))
+    cur = conn.execute(
+        f"DELETE FROM contacts WHERE user_id=? AND id IN ({placeholders})",
+        [user_id, *clean])
+    conn.execute(
+        f"DELETE FROM contact_list_members WHERE contact_id IN ({placeholders})",
+        clean)
+    conn.commit()
+    return cur.rowcount
 
 
 def export_contacts_csv(conn, user_id, path) -> int:
+    """Web: ContactService::streamExport — ALL contacts, streamed (no
+    row cap); columns email,first_name,last_name,status,created_at."""
     import csv
-    rows = list_contacts(conn, user_id, limit=100000)
+    n = 0
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["email", "first_name", "last_name", "status", "created_at"])
-        for r in rows:
+        cur = conn.execute(
+            "SELECT email, first_name, last_name, status, created_at"
+            " FROM contacts WHERE user_id=? ORDER BY created_at DESC, id DESC",
+            (user_id,))
+        for r in cur:
             w.writerow([sanitize_export_cell(r["email"]),
-                        sanitize_export_cell(r.get("first_name")),
-                        sanitize_export_cell(r.get("last_name")),
+                        sanitize_export_cell(r["first_name"]),
+                        sanitize_export_cell(r["last_name"]),
                         sanitize_export_cell(r["status"]),
-                        sanitize_export_cell(r.get("created_at"))])
-    return len(rows)
+                        sanitize_export_cell(r["created_at"])])
+            n += 1
+    return n
 
 
 def is_suppressed(conn, user_id, email) -> bool:
@@ -305,21 +347,44 @@ def list_contact_lists(conn, user_id):
 
 
 def create_contact_list(conn, user_id, name, description=None):
-    if not name.strip():
+    """Web ContactListController::create — name required ≤190,
+    description ≤500, 409 on duplicate name (also enforced by the
+    UNIQUE index added in database.init_db)."""
+    name = (name or "").strip()
+    if not name:
         return False, "List name is required.", None
-    cur = conn.execute(
-        "INSERT INTO contact_lists (user_id, name, description) VALUES (?,?,?)",
-        (user_id, name.strip(), description or None))
+    if len(name) > 190:
+        return False, "List name must be at most 190 characters.", None
+    if description and len(description) > 500:
+        return False, "Description must be at most 500 characters.", None
+    if _row(conn, "SELECT * FROM contact_lists WHERE user_id=? AND name=?",
+            (user_id, name)):
+        return False, "A list with this name already exists.", None
+    try:
+        cur = conn.execute(
+            "INSERT INTO contact_lists (user_id, name, description) VALUES (?,?,?)",
+            (user_id, name, description or None))
+    except Exception:
+        return False, "A list with this name already exists.", None
     conn.commit()
     return True, "List created.", cur.lastrowid
 
 
 def update_contact_list(conn, user_id, list_id, name, description=None):
-    if not name.strip():
+    name = (name or "").strip()
+    if not name:
         return False, "List name is required."
+    if len(name) > 190:
+        return False, "List name must be at most 190 characters."
+    if description and len(description) > 500:
+        return False, "Description must be at most 500 characters."
+    clash = _row(conn, "SELECT * FROM contact_lists WHERE user_id=? AND name=? AND id<>?",
+                 (user_id, name, list_id))
+    if clash:
+        return False, "A list with this name already exists."
     cur = conn.execute(
         "UPDATE contact_lists SET name=?, description=?, updated_at=CURRENT_TIMESTAMP"
-        " WHERE id=? AND user_id=?", (name.strip(), description or None, list_id, user_id))
+        " WHERE id=? AND user_id=?", (name, description or None, list_id, user_id))
     conn.commit()
     return (True, "List updated.") if cur.rowcount else (False, "List not found.")
 
@@ -375,39 +440,69 @@ def remove_member(conn, user_id, list_id, contact_id):
 # ---------------------------------------------------------------- templates
 def list_templates(conn, user_id):
     return _rows(conn, "SELECT * FROM email_templates WHERE user_id=?"
-                       " ORDER BY created_at DESC, id DESC", (user_id,))
+                       " ORDER BY updated_at DESC, id DESC", (user_id,))
 
 
 def create_template(conn, user_id, name, subject=None, html_body=None,
                     plain_text_body=None):
-    if not name.strip():
+    """Web TemplateController::create — name required ≤190, html_body
+    required, 409 on duplicate name."""
+    name = (name or "").strip()
+    if not name:
         return False, "Template name is required.", None
-    cur = conn.execute(
-        "INSERT INTO email_templates (user_id, name, subject, html_body, plain_text_body)"
-        " VALUES (?,?,?,?,?)",
-        (user_id, name.strip(), subject, html_body, plain_text_body))
+    if len(name) > 190:
+        return False, "Template name must be at most 190 characters.", None
+    if not (html_body or "").strip():
+        return False, "HTML body is required.", None
+    if _row(conn, "SELECT * FROM email_templates WHERE user_id=? AND name=?",
+            (user_id, name)):
+        return False, "A template with this name already exists.", None
+    try:
+        cur = conn.execute(
+            "INSERT INTO email_templates (user_id, name, subject, html_body, plain_text_body)"
+            " VALUES (?,?,?,?,?)",
+            (user_id, name, subject, html_body, plain_text_body))
+    except Exception:
+        return False, "A template with this name already exists.", None
     conn.commit()
     return True, "Template created.", cur.lastrowid
 
 
 def update_template(conn, user_id, template_id, name, subject, html_body,
                     plain_text_body):
-    if not name.strip():
+    name = (name or "").strip()
+    if not name:
         return False, "Template name is required."
+    if len(name) > 190:
+        return False, "Template name must be at most 190 characters."
+    if not (html_body or "").strip():
+        return False, "HTML body is required."
+    clash = _row(conn, "SELECT * FROM email_templates WHERE user_id=? AND name=? AND id<>?",
+                 (user_id, name, template_id))
+    if clash:
+        return False, "A template with this name already exists."
     cur = conn.execute(
         "UPDATE email_templates SET name=?, subject=?, html_body=?,"
         " plain_text_body=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?",
-        (name.strip(), subject, html_body, plain_text_body, template_id, user_id))
+        (name, subject, html_body, plain_text_body, template_id, user_id))
     conn.commit()
     return (True, "Template updated.") if cur.rowcount else (False, "Template not found.")
 
 
 def duplicate_template(conn, user_id, template_id):
+    """Web TemplateController::duplicate — "<name> (Copy)", then
+    " (Copy) 2", " (Copy) 3"… until the name is unique."""
     t = _row(conn, "SELECT * FROM email_templates WHERE id=? AND user_id=?",
              (template_id, user_id))
     if not t:
         return False, "Template not found.", None
-    return create_template(conn, user_id, f"{t['name']} (copy)", t["subject"],
+    base = f"{t['name']} (Copy)"
+    name, n = base, 2
+    while _row(conn, "SELECT * FROM email_templates WHERE user_id=? AND name=?",
+               (user_id, name)):
+        name = f"{base} {n}"
+        n += 1
+    return create_template(conn, user_id, name, t["subject"],
                            t["html_body"], t["plain_text_body"])
 
 
@@ -419,6 +514,94 @@ def delete_template(conn, user_id, template_id):
 
 
 # ---------------------------------------------------------------- campaigns
+def _active_server_ids(conn, user_id, preferred_id=None) -> list:
+    """ProviderSettingsService::activeServerIds — if the user has ANY
+    active own servers, the pool is own-only; otherwise the shared/global
+    pool. Preferred server first, then least-recently-used (last_used_at
+    NULL first, ASC), matching SmtpServerRepository::activeIds."""
+    own = _rows(conn,
+                "SELECT id FROM smtp_servers WHERE status='active'"
+                " AND owner_user_id=? ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END,"
+                " last_used_at IS NOT NULL, last_used_at ASC, id ASC",
+                (user_id, preferred_id or 0))
+    if own:
+        return [r["id"] for r in own]
+    glob = _rows(conn,
+                 "SELECT id FROM smtp_servers WHERE status='active'"
+                 " AND owner_user_id IS NULL ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END,"
+                 " last_used_at IS NOT NULL, last_used_at ASC, id ASC",
+                 (preferred_id or 0,))
+    return [r["id"] for r in glob]
+
+
+def _clamp_interval_seconds(value) -> int:
+    try:
+        return max(30, min(int(value or 30), 86400))
+    except (TypeError, ValueError):
+        return 30
+
+
+def _clamp_batch_size(value) -> int:
+    try:
+        return max(1, min(int(value or 1), 200))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _reschedule_pending(conn, campaign_id, user_id, interval_seconds, batch_size,
+                        server_ids):
+    """EmailJobRepository::reschedulePending — rebuild the remaining send
+    slots after resume: jobs are re-staggered in waves of
+    len(server_ids) * batch_size, each wave `interval` seconds after the
+    previous, never earlier than their current available_at (so an
+    overdue job sends once now, then the pace resumes — no catch-up burst).
+    Assigned SMTP rotates round-robin per batch within each wave."""
+    interval = _clamp_interval_seconds(interval_seconds)
+    batch = _clamp_batch_size(batch_size)
+    servers = [s for s in (server_ids or []) if s]
+    if not servers:
+        servers = [None]
+    jobs = _rows(conn,
+                 "SELECT id, available_at FROM email_jobs WHERE campaign_id=?"
+                 " AND status='pending' AND pacing_reserved=0 ORDER BY id",
+                 (campaign_id,))
+    now = datetime.now(timezone.utc)
+    jobs_per_interval = len(servers) * batch
+    for index, job in enumerate(jobs):
+        wave = index // jobs_per_interval
+        within = index % jobs_per_interval
+        smtp_index = within // batch
+        delay = wave * interval
+        new_at = now + timedelta(seconds=delay)
+        cur = datetime.strptime(job["available_at"], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone.utc) if job.get("available_at") else now
+        available = max(cur, new_at).strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            "UPDATE email_jobs SET smtp_server_id=?, available_at=?"
+            " WHERE id=? AND status='pending' AND pacing_reserved=0",
+            (servers[smtp_index], available, job["id"]))
+    conn.commit()
+
+
+def _validate_delivery_settings(conn, user_id, data: dict) -> str | None:
+    """CampaignService::resolveDeliverySettings — interval must be
+    30–86400, batch 1–200, and a preferred SMTP server (if any) must be
+    active in the user's pool; otherwise the web error is
+    'Choose an active SMTP server and valid sending pace.'"""
+    try:
+        interval = int(data.get("send_interval_seconds") or 30)
+        batch = int(data.get("batch_size") or 1)
+    except (TypeError, ValueError):
+        return "Choose an active SMTP server and valid sending pace."
+    if not (30 <= interval <= 86400) or not (1 <= batch <= 200):
+        return "Choose an active SMTP server and valid sending pace."
+    smtp_id = data.get("smtp_server_id")
+    if smtp_id:
+        if int(smtp_id) not in _active_server_ids(conn, user_id, int(smtp_id)):
+            return "Choose an active SMTP server and valid sending pace."
+    return None
+
+
 def validate_campaign(data: dict) -> str | None:
     """CampaignService::validate — name<=190, subject<=255 required,
     sender_name<=150, sender_email valid <=190, html_body required."""
@@ -454,20 +637,26 @@ def create_campaign(conn, user_id, data: dict):
     err = validate_campaign(data)
     if err:
         return False, err, None
-    cfg = load_settings()
+    err = _validate_delivery_settings(conn, user_id, data)
+    if err:
+        return False, err, None
+    if data.get("contact_list_id"):
+        if not _row(conn, "SELECT * FROM contact_lists WHERE id=? AND user_id=?",
+                    (data["contact_list_id"], user_id)):
+            return False, "Selected recipient list was not found.", None
     cur = conn.execute(
         "INSERT INTO campaigns (user_id, contact_list_id, smtp_server_id,"
         " send_interval_seconds, batch_size, name, subject, sender_name,"
         " sender_email, html_body, plain_text_body)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (user_id, data.get("contact_list_id"), data.get("smtp_server_id"),
-         int(data.get("send_interval_seconds") or 30),
-         int(data.get("batch_size") or cfg["queue_batch_size"]),
+         _clamp_interval_seconds(data.get("send_interval_seconds")),
+         _clamp_batch_size(data.get("batch_size")),
          data["name"].strip(), data["subject"], data.get("sender_name") or "",
          data.get("sender_email") or "", data["html_body"],
          data.get("plain_text_body")))
     conn.commit()
-    return True, "Campaign created.", cur.lastrowid
+    return True, "Campaign saved.", cur.lastrowid
 
 
 def update_campaign(conn, user_id, campaign_id, data: dict):
@@ -479,19 +668,30 @@ def update_campaign(conn, user_id, campaign_id, data: dict):
     err = validate_campaign(data)
     if err:
         return False, err
+    err = _validate_delivery_settings(conn, user_id, data)
+    if err:
+        return False, err
+    # Web CampaignService::update — while paused, the recipient list is
+    # locked: snapshots already exist, changing the list would only change
+    # the label and never replace the recipients.
+    list_id = camp["contact_list_id"] if camp["status"] == "paused" else data.get("contact_list_id")
+    if camp["status"] == "draft" and list_id:
+        if not _row(conn, "SELECT * FROM contact_lists WHERE id=? AND user_id=?",
+                    (list_id, user_id)):
+            return False, "Selected recipient list was not found."
     conn.execute(
         "UPDATE campaigns SET contact_list_id=?, smtp_server_id=?,"
         " send_interval_seconds=?, batch_size=?, name=?, subject=?,"
         " sender_name=?, sender_email=?, html_body=?, plain_text_body=?,"
         " updated_at=CURRENT_TIMESTAMP WHERE id=?",
-        (data.get("contact_list_id"), data.get("smtp_server_id"),
-         int(data.get("send_interval_seconds") or 30),
-         int(data.get("batch_size") or 1), data["name"].strip(),
+        (list_id, data.get("smtp_server_id"),
+         _clamp_interval_seconds(data.get("send_interval_seconds")),
+         _clamp_batch_size(data.get("batch_size")), data["name"].strip(),
          data["subject"], data.get("sender_name") or "",
          data.get("sender_email") or "", data["html_body"],
          data.get("plain_text_body"), campaign_id))
     conn.commit()
-    return True, "Campaign updated."
+    return True, "Campaign saved."
 
 
 def delete_campaign(conn, user_id, campaign_id):
@@ -500,6 +700,14 @@ def delete_campaign(conn, user_id, campaign_id):
         return False, "Campaign not found."
     if camp["status"] not in ("draft", "paused", "completed", "cancelled", "failed"):
         return False, "Only draft, paused or ended campaigns can be deleted."
+    # Web: also refused while an email is currently sending.
+    in_flight = conn.execute(
+        "SELECT COUNT(*) FROM email_jobs WHERE campaign_id=? AND status='processing'",
+        (campaign_id,)).fetchone()[0]
+    if in_flight:
+        return False, ("Campaign not found, still active, or currently sending"
+                       " an email. Pause/stop it and try again after the"
+                       " in-flight send finishes.")
     conn.execute("DELETE FROM attachments WHERE campaign_id=?", (campaign_id,))
     conn.execute("DELETE FROM email_jobs WHERE campaign_id=?", (campaign_id,))
     conn.execute("DELETE FROM campaign_recipients WHERE campaign_id=?", (campaign_id,))
@@ -509,8 +717,9 @@ def delete_campaign(conn, user_id, campaign_id):
 
 
 def delete_many_campaigns(conn, user_id, ids):
-    """Web: POST /api/campaigns/delete.php with ids[] — deletes what it
-    can, skips active/in-flight campaigns."""
+    """Web: POST /api/campaigns/delete.php with ids[] — max 1000,
+    deletes what it can, skips active/in-flight campaigns."""
+    ids = list(ids or [])[:1000]
     deleted, skipped = 0, 0
     for cid in ids:
         ok, _msg = delete_campaign(conn, user_id, cid)
@@ -565,6 +774,8 @@ def update_recipient_override(conn, user_id, campaign_id, recipient_id,
         " updated_at=CURRENT_TIMESTAMP WHERE id=?",
         (subject_override, html_body_override, plain_text_body_override,
          recipient_id))
+    _audit(conn, user_id, "campaign_recipient_content_updated",
+           "campaign_recipient", recipient_id, {"campaign_id": campaign_id})
     conn.commit()
     return True, "This recipient email was updated. Other pending emails are unchanged."
 
@@ -586,30 +797,67 @@ def _set_status(conn, campaign_id, status, extra=""):
     conn.commit()
 
 
+def start_preview(conn, user_id, campaign_id) -> dict | None:
+    """Data for the web Start confirmation dialog (campaigns.js):
+    `Start "<name>" and send only to "<list>" (<member_count> contacts)?`
+    member_count is the list's total members (web), eligible_count is the
+    subscribed, non-suppressed subset that will actually be queued."""
+    camp = get_campaign(conn, user_id, campaign_id)
+    if not camp:
+        return None
+    lst = _row(conn, "SELECT * FROM contact_lists WHERE id=? AND user_id=?",
+               (camp["contact_list_id"], user_id)) if camp["contact_list_id"] else None
+    member_count = 0
+    eligible_count = 0
+    if lst:
+        member_count = conn.execute(
+            "SELECT COUNT(*) FROM contact_list_members WHERE list_id=?",
+            (lst["id"],)).fetchone()[0]
+        eligible_count = len(eligible_for_list(conn, lst["id"], user_id))
+    servers = _active_server_ids(conn, user_id, camp.get("smtp_server_id"))
+    smtp_label = None
+    if camp.get("smtp_server_id"):
+        row = _row(conn, "SELECT label FROM smtp_servers WHERE id=?",
+                   (camp["smtp_server_id"],))
+        smtp_label = row["label"] if row else None
+    return {"campaign": camp, "list_name": lst["name"] if lst else None,
+            "member_count": member_count, "eligible_count": eligible_count,
+            "smtp_label": smtp_label, "smtp_server_count": len(servers),
+            "send_interval_seconds": camp["send_interval_seconds"],
+            "batch_size": camp["batch_size"]}
+
+
 def start_campaign(conn, user_id, campaign_id, smtp_factory=None):
     """CampaignLifecycleService::start — draft only, subject+body required,
     list required, at least one active SMTP server, at least one eligible
-    recipient; snapshots recipients + creates one email_job each."""
+    recipient; snapshots recipients + creates one email_job each, staggered
+    exactly like EmailJobRepository::createForRecipients: jobs are grouped
+    in waves of len(active_servers) * batch_size, each wave
+    send_interval_seconds after the previous, and each job is assigned its
+    SMTP server round-robin within its wave."""
     camp = get_campaign(conn, user_id, campaign_id)
     if not camp:
         return False, "Campaign not found."
     if camp["status"] != "draft":
         return False, "This campaign has already been started."
     if not (camp["subject"] or "").strip() or not camp["html_body"]:
-        return False, "Subject and HTML body are required before starting."
+        return False, "Subject and HTML body are required before starting. Sender name, sender email, and plain text are optional."
     if not camp["contact_list_id"]:
         return False, "Select a recipient list before starting this campaign."
-    pool = (smtp_factory or SmtpPool)(conn, user_id,
-                                      camp.get("smtp_server_id"))
-    if pool.active_server_count() == 0:
-        return False, "No active SMTP server is configured yet. Add one in SMTP Servers."
+    server_ids = _active_server_ids(conn, user_id, camp.get("smtp_server_id"))
+    if not server_ids:
+        return False, "No active SMTP server is configured yet. Ask an administrator to add one in Settings → SMTP Servers."
     eligible = eligible_for_list(conn, camp["contact_list_id"], user_id)
     if not eligible:
         return False, ("No eligible recipients in the selected list — everyone may be"
                        " unsubscribed/bounced/blocked, or the list is empty.")
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    interval = _clamp_interval_seconds(camp["send_interval_seconds"])
+    batch = _clamp_batch_size(camp["batch_size"])
+    servers = server_ids
+    jobs_per_interval = len(servers) * batch
+    now = datetime.now(timezone.utc)
     recipient_ids = []
-    for c in eligible:
+    for index, c in enumerate(eligible):
         custom = c.get("custom_data")
         name = f"{c.get('first_name') or ''} {c.get('last_name') or ''}".strip()
         cur = conn.execute(
@@ -618,14 +866,19 @@ def start_campaign(conn, user_id, campaign_id, smtp_factory=None):
             " VALUES (?,?,?,?,?)",
             (campaign_id, c["id"], c["email"], name or None, custom))
         recipient_ids.append(cur.lastrowid)
+        wave = index // jobs_per_interval
+        within = index % jobs_per_interval
+        smtp_index = within // batch
+        available = (now + timedelta(seconds=wave * interval)).strftime(
+            "%Y-%m-%d %H:%M:%S")
         conn.execute(
             "INSERT INTO email_jobs (campaign_id, campaign_recipient_id,"
-            " smtp_server_id) VALUES (?,?,?)",
-            (campaign_id, cur.lastrowid, camp.get("smtp_server_id")))
+            " smtp_server_id, available_at) VALUES (?,?,?,?)",
+            (campaign_id, cur.lastrowid, servers[smtp_index], available))
     conn.execute(
         "UPDATE campaigns SET status='queued', total_recipients=?,"
         " started_at=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-        (len(recipient_ids), now, campaign_id))
+        (len(recipient_ids), now.strftime("%Y-%m-%d %H:%M:%S"), campaign_id))
     _audit(conn, user_id, "campaign_started", "campaign", campaign_id,
            {"recipient_count": len(recipient_ids)})
     conn.commit()
@@ -633,18 +886,36 @@ def start_campaign(conn, user_id, campaign_id, smtp_factory=None):
                   " The worker will begin sending shortly.")
 
 
+def pending_queue(conn, user_id, campaign_id, page=1, search="", per_page=25):
+    """Web: CampaignRecipientOverrideService::pendingQueue — the Recipient
+    Queue panel shows only pending/processing jobs (25/page), ordered by
+    recipient, with the first pending row marked 'Next up' in the UI."""
+    if not get_campaign(conn, user_id, campaign_id):
+        return {"items": [], "total": 0, "page": 1, "per_page": per_page}
+    page = max(1, int(page or 1))
+    sql = ("SELECT cr.*, j.status AS job_status, j.available_at"
+           " FROM campaign_recipients cr JOIN email_jobs j"
+           " ON j.campaign_recipient_id=cr.id"
+           " WHERE cr.campaign_id=? AND j.status IN ('pending','processing')")
+    params: list = [campaign_id]
+    if search:
+        sql += " AND (cr.email_snapshot LIKE ? OR cr.name_snapshot LIKE ?)"
+        params += [f"%{search}%"] * 2
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM ({sql})", params).fetchone()[0]
+    sql += " ORDER BY cr.id LIMIT ? OFFSET ?"
+    params += [per_page, (page - 1) * per_page]
+    return {"items": _rows(conn, sql, params), "total": total,
+            "page": page, "per_page": per_page}
+
+
 def pause_campaign(conn, user_id, campaign_id):
+    """Web CampaignRepository::pause — queued/running -> paused only.
+    (No 'already finished -> completed' shortcut: the web service just
+    pauses; the worker marks it completed when no jobs are left.)"""
     camp = get_campaign(conn, user_id, campaign_id)
     if not camp or camp["status"] not in ("queued", "running"):
         return False, "Campaign not found or not currently running."
-    # If nothing is left to send, the web service marks it completed instead.
-    left = conn.execute(
-        "SELECT COUNT(*) FROM email_jobs WHERE campaign_id=? AND status IN"
-        " ('pending','processing')", (campaign_id,)).fetchone()[0]
-    if left == 0:
-        _set_status(conn, campaign_id, "completed",
-                    ", completed_at=CURRENT_TIMESTAMP")
-        return True, "Campaign was already finished and is now marked completed."
     _set_status(conn, campaign_id, "paused")
     _audit(conn, user_id, "campaign_paused", "campaign", campaign_id)
     conn.commit()
@@ -652,27 +923,46 @@ def pause_campaign(conn, user_id, campaign_id):
 
 
 def resume_campaign(conn, user_id, campaign_id):
+    """Web CampaignLifecycleService::resume — clear pacing reservations,
+    re-stagger the remaining pending jobs (reschedulePending), set queued.
+    If nothing is outstanding, the campaign was already finished: mark it
+    completed here instead of leaving it queued forever."""
     camp = get_campaign(conn, user_id, campaign_id)
     if not camp or camp["status"] != "paused":
         return False, "Campaign not found or not currently paused."
     conn.execute(
-        "UPDATE email_jobs SET available_at=CURRENT_TIMESTAMP WHERE campaign_id=?"
-        " AND status='pending'", (campaign_id,))
+        "UPDATE email_jobs SET pacing_reserved=0 WHERE campaign_id=?"
+        " AND status IN ('pending','processing')", (campaign_id,))
+    _reschedule_pending(conn, campaign_id, user_id,
+                        camp["send_interval_seconds"], camp["batch_size"],
+                        _active_server_ids(conn, user_id, camp.get("smtp_server_id")))
     _set_status(conn, campaign_id, "queued")
     _audit(conn, user_id, "campaign_resumed", "campaign", campaign_id)
     conn.commit()
+    left = conn.execute(
+        "SELECT COUNT(*) FROM email_jobs WHERE campaign_id=?"
+        " AND status IN ('pending','processing')", (campaign_id,)).fetchone()[0]
+    if left == 0:
+        _set_status(conn, campaign_id, "completed",
+                    ", completed_at=CURRENT_TIMESTAMP")
+        _audit(conn, user_id, "campaign_resumed_completed", "campaign", campaign_id)
+        conn.commit()
+        return True, "Campaign was already finished and is now marked completed."
     return True, "Campaign resumed and queued for the worker."
 
 
 def cancel_campaign(conn, user_id, campaign_id):
+    """Web CampaignRepository::cancel — only queued/running/paused."""
     camp = get_campaign(conn, user_id, campaign_id)
-    if not camp or camp["status"] in ("completed", "cancelled"):
-        return False, "Campaign not found or already ended."
-    if camp["status"] == "draft":
-        return False, "A draft campaign cannot be cancelled — delete it instead."
+    if not camp or camp["status"] not in ("queued", "running", "paused"):
+        return False, "Campaign not found or already finished."
     cur = conn.execute(
         "UPDATE email_jobs SET status='cancelled' WHERE campaign_id=?"
-        " AND status IN ('pending','processing')", (campaign_id,))
+        " AND status='pending'", (campaign_id,))
+    # Web cancelPendingForCampaign cancels pending jobs ONLY — a job
+    # already in flight finishes and records its real outcome, which is
+    # why the message below ("Any already in flight will still
+    # complete.") is true.
     # Recipients stay 'pending' (never a fake 'failed') — web decision.
     _set_status(conn, campaign_id, "cancelled",
                 ", completed_at=CURRENT_TIMESTAMP")
@@ -694,7 +984,8 @@ def retry_failed(conn, user_id, campaign_id):
         " ON j.campaign_recipient_id=cr.id WHERE cr.campaign_id=?"
         " AND j.status='failed'", (campaign_id,)).fetchall()
     if not failed:
-        return False, "There are no failed sends to retry."
+        # Web returns success here, not an error: "No failed sends to retry."
+        return True, "No failed sends to retry."
     for (rid,) in failed:
         conn.execute(
             "UPDATE email_jobs SET status='pending', attempts=0,"
@@ -704,8 +995,9 @@ def retry_failed(conn, user_id, campaign_id):
             "UPDATE campaign_recipients SET status='pending', error_message=NULL"
             " WHERE id=?", (rid,))
     if camp["status"] in ("completed", "failed"):
+        # Web reopenForRetry sets status='running' (not 'queued').
         conn.execute(
-            "UPDATE campaigns SET status='queued', completed_at=NULL,"
+            "UPDATE campaigns SET status='running', completed_at=NULL,"
             " updated_at=CURRENT_TIMESTAMP WHERE id=?", (campaign_id,))
     conn.execute(
         "UPDATE campaigns SET failed_count=(SELECT COUNT(*) FROM campaign_recipients"
@@ -718,22 +1010,31 @@ def retry_failed(conn, user_id, campaign_id):
 
 
 def restart_campaign(conn, user_id, campaign_id):
-    """Restart an ended campaign as a fresh draft (web restartAsDraft)."""
+    """Web CampaignLifecycleService::restartAsDraft — creates a NEW
+    campaign named "<name> (Restart)" (name truncated to 180 chars first)
+    as a draft, preserving subject/bodies/list/SMTP/interval/batch. The
+    old run stays in history untouched. Returns (ok, message, new_id)."""
     camp = get_campaign(conn, user_id, campaign_id)
     if not camp:
-        return False, "Campaign not found."
+        return False, "Campaign not found.", None
     if camp["status"] not in ("completed", "failed", "cancelled"):
-        return False, "Only an ended campaign can be restarted."
-    conn.execute("DELETE FROM email_jobs WHERE campaign_id=?", (campaign_id,))
-    conn.execute("DELETE FROM campaign_recipients WHERE campaign_id=?",
-                 (campaign_id,))
-    conn.execute(
-        "UPDATE campaigns SET status='draft', total_recipients=0,"
-        " submitted_count=0, sent_count=0, failed_count=0, delivered_count=0,"
-        " bounced_count=0, started_at=NULL, completed_at=NULL,"
-        " updated_at=CURRENT_TIMESTAMP WHERE id=?", (campaign_id,))
+        return False, "Only an ended campaign can be restarted.", None
+    name = (camp["name"] or "")[:180] + " (Restart)"
+    cur = conn.execute(
+        "INSERT INTO campaigns (user_id, contact_list_id, smtp_server_id,"
+        " send_interval_seconds, batch_size, name, subject, sender_name,"
+        " sender_email, html_body, plain_text_body, status)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,'draft')",
+        (user_id, camp["contact_list_id"], camp["smtp_server_id"],
+         camp["send_interval_seconds"], camp["batch_size"], name,
+         camp["subject"], camp["sender_name"], camp["sender_email"],
+         camp["html_body"], camp.get("plain_text_body")))
+    new_id = cur.lastrowid
+    _audit(conn, user_id, "campaign_restarted_as_draft", "campaign", new_id,
+           {"source_campaign_id": campaign_id})
     conn.commit()
-    return True, "Campaign restarted as a draft."
+    return True, ("A fresh campaign draft was created. The previous run"
+                  " remains in campaign history."), new_id
 
 
 def test_send(conn, user_id, campaign_id, to_email, smtp_factory=None):
@@ -743,17 +1044,32 @@ def test_send(conn, user_id, campaign_id, to_email, smtp_factory=None):
     if not is_valid_email((to_email or "").strip().lower()):
         return False, "Enter a valid test email address."
     pool = (smtp_factory or SmtpPool)(conn, user_id, camp.get("smtp_server_id"))
-    # Web: prefer a contact with the same email, else sample the
-    # campaign's recipient list, so {{first_name}} etc. render real data.
+    # Web sampleForCampaign priority: (1) a campaign-recipient snapshot
+    # matching the test email, (2) a contact with that email, (3) the
+    # first eligible contact of the campaign's list. Test variables are
+    # filtered to variable1–variable10 only (web testVariables).
     sample = {"first_name": "Test", "last_name": "User", "email": to_email}
-    contact = _row(conn, "SELECT * FROM contacts WHERE user_id=? AND email=?",
-                   (user_id, to_email.strip().lower()))
-    if contact is None and camp.get("contact_list_id"):
-        eligible = eligible_for_list(conn, camp["contact_list_id"], user_id)
-        contact = eligible[0] if eligible else None
-    if contact is not None:
-        sample = variables_for_contact(contact)
-        sample["email"] = contact.get("email") or to_email
+    contact = None
+    snap = _row(conn, "SELECT * FROM campaign_recipients WHERE campaign_id=?"
+                      " AND email_snapshot=?", (campaign_id, to_email.strip().lower()))
+    if snap is not None:
+        sample = variables_for_contact({
+            "first_name": (snap["name_snapshot"] or "").split(" ")[0],
+            "last_name": " ".join((snap["name_snapshot"] or "").split(" ")[1:]),
+            "email": snap["email_snapshot"],
+            "custom_data_snapshot": snap.get("custom_data_snapshot")})
+    else:
+        contact = _row(conn, "SELECT * FROM contacts WHERE user_id=? AND email=?",
+                       (user_id, to_email.strip().lower()))
+        if contact is None and camp.get("contact_list_id"):
+            eligible = eligible_for_list(conn, camp["contact_list_id"], user_id)
+            contact = eligible[0] if eligible else None
+        if contact is not None:
+            sample = variables_for_contact(contact)
+    sample = {k: v for k, v in sample.items()
+              if k in ("first_name", "last_name", "email", "name")
+              or re.match(r"^variable(?:10|[1-9])$", k)}
+    sample["email"] = to_email
     ok, _sid, err = pool.send_email(
         camp.get("sender_name") or "", camp.get("sender_email") or "",
         to_email, render(camp["subject"], sample),
@@ -765,32 +1081,90 @@ def refresh_campaign_counts(conn, campaign_id):
     counts = {r[0]: r[1] for r in conn.execute(
         "SELECT status, COUNT(*) FROM campaign_recipients"
         " WHERE campaign_id=? GROUP BY status", (campaign_id,))}
-    sent = counts.get("sent", 0) + counts.get("delivered", 0)
+    # Web increments BOTH submitted_count and sent_count when a message is
+    # accepted (CampaignRepository::incrementSubmitted does both), and the
+    # recipient status after success is 'submitted'. Desktop keeps both
+    # 'submitted' and 'sent' recipient rows, so both aggregates count them.
+    submitted = (counts.get("submitted", 0) + counts.get("sent", 0)
+                 + counts.get("delivered", 0))
+    sent = submitted
     conn.execute(
         "UPDATE campaigns SET sent_count=?, failed_count=?, delivered_count=?,"
         " bounced_count=?, submitted_count=?, updated_at=CURRENT_TIMESTAMP"
         " WHERE id=?",
         (sent, counts.get("failed", 0), counts.get("delivered", 0),
-         counts.get("bounced", 0), counts.get("submitted", 0), campaign_id))
+         counts.get("bounced", 0), submitted, campaign_id))
     conn.commit()
 
 
 # -------------------------------------------------------------- attachments
 def list_attachments(conn, user_id, campaign_id):
+    """Web CampaignAttachment::toArray — only id, original_filename,
+    mime_type, size_bytes, created_at (no stored filename / path)."""
     if not get_campaign(conn, user_id, campaign_id):
         return []
-    return _rows(conn, "SELECT * FROM attachments WHERE campaign_id=? ORDER BY id",
+    return _rows(conn, "SELECT id, original_filename, mime_type, size_bytes,"
+                       " created_at FROM attachments WHERE campaign_id=? ORDER BY id",
                  (campaign_id,))
 
 
-def add_attachment(conn, user_id, campaign_id, src_path):
-    """AttachmentService: 4 MB/file, 7 MB/campaign, allow-list by extension."""
+def attachment_file_path(row: dict) -> str:
+    """storage_path is stored relative to the attachments dir (web stores
+    a relative 'uploads/<name>'); resolve it here so old absolute
+    paths keep working too."""
+    import os
+    path = row["storage_path"]
+    if os.path.isabs(path):
+        return path
+    return os.path.join(ATTACHMENTS_DIR, os.path.basename(path))
+
+
+def _sniff_mime(path: str, ext: str) -> str:
+    """Web AttachmentService detects MIME with finfo (content sniffing),
+    not the extension. stdlib equivalent: check magic bytes, fall back
+    to the extension guess."""
     import mimetypes
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+    except OSError:
+        head = b""
+    if head.startswith(b"%PDF"):
+        return "application/pdf"
+    if head.startswith(b"\x89PNG"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"GIF8"):
+        return "image/gif"
+    if head.startswith(b"PK\x03\x04"):
+        return {".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}.get(
+                    ext, "application/zip")
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        return {".doc": "application/msword",
+                ".xls": "application/vnd.ms-excel"}.get(ext, "application/octet-stream")
+    # No magic matched: a renamed file must still be caught by content.
+    # Plain-text content sniffs as text/plain (or text/csv for .csv),
+    # whatever the extension claims — finfo behaves the same way.
+    if ext == ".csv":
+        return "text/csv"
+    try:
+        text = head.decode("utf-8")
+        if text and all(c.isprintable() or c in "\n\r\t" for c in text):
+            return "text/plain"
+    except UnicodeDecodeError:
+        pass
+    return mimetypes.guess_type(path)[0] or "application/octet-stream"
+
+
+def add_attachment(conn, user_id, campaign_id, src_path):
+    """AttachmentService: 4 MB/file, 7 MB/campaign, MIME detected from
+    file content. No status gate — web allows uploads for a campaign in
+    any status (ownership is the only check)."""
     camp = get_campaign(conn, user_id, campaign_id)
     if not camp:
         return False, "Campaign not found.", None
-    if camp["status"] != "draft":
-        return False, "Attachments can only be added to draft campaigns.", None
     size = os.path.getsize(src_path)
     cfg = load_settings()
     if size > int(cfg["attachment_max_file_bytes"]):
@@ -804,17 +1178,20 @@ def add_attachment(conn, user_id, campaign_id, src_path):
     if ext not in ALLOWED_ATTACHMENT_EXTS:
         return False, ("File type not allowed. Allowed: PDF, Word, Excel, CSV,"
                        " TXT, PNG, JPG, GIF, ZIP."), None
+    mime = _sniff_mime(src_path, ext)
+    if mime not in ALLOWED_ATTACHMENT_MIMES:
+        return False, (f"File type not allowed (detected: {mime}). Allowed:"
+                       " PDF, Word, Excel, CSV, TXT, PNG, JPG, GIF, ZIP."), None
     os.makedirs(ATTACHMENTS_DIR, exist_ok=True)
     stored = f"{uuid.uuid4().hex}{ext}"
     dest = os.path.join(ATTACHMENTS_DIR, stored)
     with open(src_path, "rb") as src, open(dest, "wb") as out:
         out.write(src.read())
-    mime = mimetypes.guess_type(src_path)[0] or "application/octet-stream"
     cur = conn.execute(
         "INSERT INTO attachments (campaign_id, uploaded_by, original_filename,"
         " stored_filename, mime_type, size_bytes, storage_path)"
         " VALUES (?,?,?,?,?,?,?)",
-        (campaign_id, user_id, os.path.basename(src_path), stored, mime, size, dest))
+        (campaign_id, user_id, os.path.basename(src_path), stored, mime, size, stored))
     conn.commit()
     return True, "Attachment added.", cur.lastrowid
 
@@ -825,7 +1202,7 @@ def delete_attachment(conn, user_id, campaign_id, attachment_id):
     if not att or not get_campaign(conn, user_id, campaign_id):
         return False
     try:
-        os.remove(att["storage_path"])
+        os.remove(attachment_file_path(att))
     except OSError:
         pass
     conn.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
@@ -835,26 +1212,67 @@ def delete_attachment(conn, user_id, campaign_id, attachment_id):
 
 # ------------------------------------------------------------- SMTP servers
 def smtp_owner_scope(user: dict):
-    """Admins see the global pool (owner NULL); a user with permission
-    sees global + their own. Others see nothing (web SmtpAccessMiddleware)."""
-    return None if user["role"] == "admin" else user["id"]
+    """Web SmtpAccessMiddleware / SmtpServerController::ownerScope —
+    admin sees the global pool (owner NULL); a user WITH the
+    can_manage_own_smtp permission sees their OWN pool only; anyone
+    else sees nothing (403 on web). This is the LIST scope — the
+    sending pool (SmtpPool.active_servers) is separate: own-if-any,
+    else global."""
+    if user["role"] == "admin":
+        return None
+    if user.get("can_manage_own_smtp"):
+        return user["id"]
+    return False
+
+
+def _public_server(row: dict) -> dict:
+    """SmtpServer::toArray never includes password material."""
+    d = dict(row)
+    d.pop("encrypted_password", None)
+    return d
 
 
 def list_smtp_servers(conn, user: dict):
+    scope = smtp_owner_scope(user)
+    if scope is False:
+        return []
+    if scope is None:
+        rows = _rows(conn, "SELECT * FROM smtp_servers WHERE owner_user_id IS NULL"
+                           " ORDER BY created_at DESC, id DESC")
+    else:
+        rows = _rows(conn,
+                     "SELECT * FROM smtp_servers WHERE owner_user_id=?"
+                     " ORDER BY created_at DESC, id DESC", (scope,))
+    return [_public_server(r) for r in rows]
+
+
+def get_smtp_server(conn, user: dict, server_id):
+    """Full server row (including encrypted_password) for internal use
+    only — test-connection needs the password to log in. The list
+    endpoint never returns password material."""
+    row = _row(conn, "SELECT * FROM smtp_servers WHERE id=?", (server_id,))
+    if not row:
+        return None
     if user["role"] == "admin":
-        return _rows(conn, "SELECT * FROM smtp_servers WHERE owner_user_id IS NULL"
-                           " ORDER BY id")
-    return _rows(conn,
-                 "SELECT * FROM smtp_servers WHERE owner_user_id IS NULL"
-                 " OR owner_user_id=? ORDER BY id", (user["id"],))
+        if row["owner_user_id"] is not None:
+            return None
+    elif row["owner_user_id"] != user["id"]:
+        return None
+    return row
 
 
 def create_smtp_server(conn, user: dict, data: dict):
+    """Web: SmtpAccessMiddleware — only admins and users with
+    can_manage_own_smtp may create servers."""
+    if user["role"] != "admin" and not user.get("can_manage_own_smtp"):
+        return False, "You do not have permission to manage SMTP servers.", None
     err = validate_server_input(data)
     if err:
         return False, err, None
     if not data.get("password"):
         return False, "Password is required.", None
+    if len(data["password"]) > 10000:
+        return False, "Password must be at most 10000 characters.", None
     owner = None if user["role"] == "admin" else user["id"]
     cur = conn.execute(
         "INSERT INTO smtp_servers (owner_user_id, label, host, port, encryption,"
@@ -864,6 +1282,8 @@ def create_smtp_server(conn, user: dict, data: dict):
          int(data["port"]), data["encryption"], data["username"].strip(),
          encrypt_secret(data["password"]), data["from_email"].strip(),
          data.get("from_name") or None))
+    _audit(conn, user["id"], "smtp_server_created", "smtp_server", cur.lastrowid,
+           {"label": data["label"].strip()})
     conn.commit()
     return True, "SMTP server added.", cur.lastrowid
 
@@ -877,6 +1297,8 @@ def update_smtp_server(conn, user: dict, server_id, data: dict):
         return False, "Server not found."
     if user["role"] != "admin" and row["owner_user_id"] != user["id"]:
         return False, "Server not found."
+    if data.get("password") and len(data["password"]) > 10000:
+        return False, "Password must be at most 10000 characters."
     password = (encrypt_secret(data["password"]) if data.get("password")
                 else row["encrypted_password"])
     conn.execute(
@@ -886,6 +1308,7 @@ def update_smtp_server(conn, user: dict, server_id, data: dict):
         (data["label"].strip(), data["host"].strip(), int(data["port"]),
          data["encryption"], data["username"].strip(), password,
          data["from_email"].strip(), data.get("from_name") or None, server_id))
+    _audit(conn, user["id"], "smtp_server_updated", "smtp_server", server_id)
     conn.commit()
     return True, "SMTP server updated."
 
@@ -895,6 +1318,7 @@ def delete_smtp_server(conn, user: dict, server_id):
     if not row or (user["role"] != "admin" and row["owner_user_id"] != user["id"]):
         return False
     cur = conn.execute("DELETE FROM smtp_servers WHERE id=?", (server_id,))
+    _audit(conn, user["id"], "smtp_server_deleted", "smtp_server", server_id)
     conn.commit()
     return cur.rowcount > 0
 
@@ -906,61 +1330,163 @@ def reactivate_smtp_server(conn, user: dict, server_id):
     conn.execute(
         "UPDATE smtp_servers SET status='active', consecutive_failures=0,"
         " last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?", (server_id,))
+    _audit(conn, user["id"], "smtp_server_reactivated", "smtp_server", server_id)
     conn.commit()
     return True, "Server reactivated."
 
 
-def import_smtp_csv(conn, user: dict, path: str):
-    """Required columns (web template): label,host,port,username,password,
-    from_email. Encryption defaults to tls; from_name optional."""
+# Web SmtpCredentialFileService: header aliases + encryption
+# normalisation, shared by the SMTP import and both backup imports.
+_SMTP_HEADER_ALIASES = {
+    "server": "label", "server_name": "label",
+    "smtp_host": "host", "hostname": "host",
+    "smtp_port": "port",
+    "user": "username", "smtp_user": "username", "login": "username",
+    "pass": "password", "smtp_password": "password",
+    "sender_email": "from_email", "sender": "from_email",
+    "sender_name": "from_name",
+}
+
+
+def _normalise_encryption(value: str) -> str:
+    v = (value or "").strip().lower()
+    if v in ("starttls", "587", "tls"):
+        return "tls"
+    if v in ("ssl", "smtps", "465"):
+        return "ssl"
+    if v in ("none", "plain", "no", "0", ""):
+        return "none"
+    return v
+
+
+def _read_credential_csv(path: str, max_rows: int = 5000):
+    """Read + validate a credential CSV the web way and return
+    (ok, error, rows). Limits: .csv only, 5 MB, max_rows rows.
+    Header aliases are applied, encryption is normalised, and the
+    first bad row fails the WHOLE file (web fails the file, it does
+    not skip rows). Returns normalised row dicts (keys lower-cased)."""
     import csv
     if not path.lower().endswith(".csv"):
-        return False, "Only .csv files are accepted.", 0
-    owner = None if user["role"] == "admin" else user["id"]
-    added, errors = 0, []
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        headers = {h.strip().lower() for h in (reader.fieldnames or [])}
-        missing = {"label", "host", "username", "password", "from_email"} - headers
+        return False, "Only .csv files are accepted.", []
+    if os.path.getsize(path) > 5 * 1024 * 1024:
+        return False, "File is too large (max 5 MB).", []
+    try:
+        handle = open(path, newline="", encoding="utf-8-sig")
+    except Exception as exc:
+        return False, f"Could not read file: {exc}", []
+    with handle:
+        reader = csv.DictReader(handle)
+        raw_headers = [str(h or "").strip().lower() for h in (reader.fieldnames or [])]
+        headers = {_SMTP_HEADER_ALIASES.get(h, h) for h in raw_headers}
+        missing = {"label", "host", "port", "username", "password",
+                   "from_email"} - headers
         if missing:
-            return False, f"Missing required column(s): {', '.join(sorted(missing))}.", 0
-        for n, row in enumerate(reader, start=2):
-            row = {(k or "").strip().lower(): (v or "").strip()
-                   for k, v in row.items()}
-            data = {"label": row.get("label", ""), "host": row.get("host", ""),
-                    "port": row.get("port") or "587",
-                    "encryption": row.get("encryption") or "tls",
-                    "username": row.get("username", ""),
-                    "password": row.get("password", ""),
-                    "from_email": row.get("from_email", ""),
-                    "from_name": row.get("from_name", "")}
-            err = validate_server_input(data)
-            if err or not data["password"]:
-                errors.append(f"Row {n}: {err or 'Password is required.'}")
-                continue
-            conn.execute(
+            return False, f"Missing required column(s): {', '.join(sorted(missing))}.", []
+        rows = []
+        for n, raw in enumerate(reader, start=2):
+            row = {}
+            for k, v in raw.items():
+                key = _SMTP_HEADER_ALIASES.get((k or "").strip().lower(),
+                                               (k or "").strip().lower())
+                row[key] = (v or "").strip()
+            row["port"] = row.get("port") or "587"
+            row["encryption"] = _normalise_encryption(row.get("encryption") or "tls")
+            row["from_name"] = row.get("from_name", "")
+            err = validate_server_input(row)
+            if err or not row.get("password"):
+                return False, f"Row {n}: {err or 'Password is required.'}", []
+            if len(row["password"]) > 10000:
+                return False, f"Row {n}: Password must be at most 10000 characters.", []
+            rows.append(row)
+        if len(rows) > max_rows:
+            return False, f"This file has more than {max_rows} rows.", []
+    return True, "", rows
+
+
+def import_smtp_csv(conn, user: dict, path: str):
+    """Web POST /api/settings/smtp/import.php — .csv (+.xlsx on web),
+    5 MB / 5,000 rows, header aliases, encryption normalisation; the
+    first bad row fails the whole file; the insert is one transaction
+    (all-or-nothing) with a per-server audit. .xlsx is not readable
+    with stdlib only — CSV only on desktop (see README)."""
+    ok, err, rows = _read_credential_csv(path)
+    if not ok:
+        return False, err, 0
+    owner = None if user["role"] == "admin" else user["id"]
+    try:
+        for row in rows:
+            cur = conn.execute(
                 "INSERT INTO smtp_servers (owner_user_id, label, host, port,"
                 " encryption, username, encrypted_password, from_email, from_name)"
                 " VALUES (?,?,?,?,?,?,?,?,?)",
-                (owner, data["label"], data["host"], int(data["port"]),
-                 data["encryption"], data["username"],
-                 encrypt_secret(data["password"]), data["from_email"],
-                 data["from_name"] or None))
-            added += 1
-    conn.commit()
-    msg = f"{added} server(s) imported."
-    if errors:
-        msg += " Skipped: " + "; ".join(errors[:5])
-    return True, msg, added
+                (owner, row["label"], row["host"], int(row["port"]),
+                 row["encryption"], row["username"],
+                 encrypt_secret(row["password"]), row["from_email"],
+                 row["from_name"] or None))
+            _audit(conn, user["id"], "smtp_server_created", "smtp_server",
+                   cur.lastrowid, {"label": row["label"], "import": True})
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        return False, f"Import failed, nothing was added: {exc}", 0
+    return True, f"{len(rows)} server(s) imported.", len(rows)
 
 
 # -------------------------------------------------------------- SMTP backup
+def _public_backup(row: dict) -> dict:
+    """SmtpBackupService::list never includes any password material."""
+    d = dict(row)
+    d.pop("encrypted_password", None)
+    return d
+
+
 def list_smtp_backups(conn, user: dict):
+    """Web: any SmtpAccessMiddleware-permitted user sees ALL backups
+    (passwords excluded); anyone else sees only their own contributions.
+    Status is normalised: an 'added' row whose server is gone reads
+    as 'available' again."""
     if user["role"] == "admin" or user.get("can_manage_own_smtp"):
-        return _rows(conn, "SELECT * FROM smtp_server_backups ORDER BY created_at DESC, id DESC")
-    return _rows(conn,
-                 "SELECT * FROM smtp_server_backups WHERE contributor_user_id=?"
-                 " ORDER BY created_at DESC, id DESC", (user["id"],))
+        rows = _rows(conn, "SELECT * FROM smtp_server_backups ORDER BY created_at DESC, id DESC")
+    else:
+        rows = _rows(conn,
+                     "SELECT * FROM smtp_server_backups WHERE contributor_user_id=?"
+                     " ORDER BY created_at DESC, id DESC", (user["id"],))
+    out = []
+    for r in rows:
+        d = _public_backup(r)
+        if d["status"] == "added" and d.get("added_smtp_server_id") is not None:
+            gone = conn.execute("SELECT 1 FROM smtp_servers WHERE id=?",
+                                (d["added_smtp_server_id"],)).fetchone() is None
+            if gone:
+                d["status"] = "available"
+        out.append(d)
+    return out
+
+
+def backup_contributors(conn, user: dict):
+    """Web SmtpBackupService::list contributors aggregation
+    (countsByContributor: email/name/server_count)."""
+    if user["role"] != "admin" and not user.get("can_manage_own_smtp"):
+        rows = _rows(conn,
+                     "SELECT contributor_name, contributor_email, COUNT(*) AS server_count"
+                     " FROM smtp_server_backups WHERE contributor_user_id=?"
+                     " GROUP BY contributor_name, contributor_email",
+                     (user["id"],))
+    else:
+        rows = _rows(conn,
+                     "SELECT contributor_name, contributor_email, COUNT(*) AS server_count"
+                     " FROM smtp_server_backups"
+                     " GROUP BY contributor_name, contributor_email"
+                     " ORDER BY server_count DESC")
+    return rows
+
+
+def my_contributions(conn, user_id):
+    """Web GET /api/smtp-backup/my-contributions.php — the caller's own
+    contributed backups, passwords excluded."""
+    return [_public_backup(r) for r in _rows(
+        conn, "SELECT * FROM smtp_server_backups WHERE contributor_user_id=?"
+              " ORDER BY created_at DESC, id DESC", (user_id,))]
 
 
 def my_backup_count(conn, user_id):
@@ -975,6 +1501,8 @@ def submit_smtp_backup(conn, user: dict, data: dict):
         return False, err, None
     if not data.get("password"):
         return False, "Password is required.", None
+    if len(data["password"]) > 10000:
+        return False, "Password must be at most 10000 characters.", None
     cur = conn.execute(
         "INSERT INTO smtp_server_backups (contributor_user_id, contributor_name,"
         " contributor_email, created_by_user_id, label, host, port, encryption,"
@@ -985,6 +1513,8 @@ def submit_smtp_backup(conn, user: dict, data: dict):
          data["encryption"], data["username"].strip(),
          encrypt_secret(data["password"]), data["from_email"].strip(),
          data.get("from_name") or None))
+    _audit(conn, user["id"], "smtp_backup_contributed", "smtp_server_backup",
+           cur.lastrowid, {"label": data["label"].strip()})
     conn.commit()
     return True, "SMTP backup submitted. Thank you for contributing.", cur.lastrowid
 
@@ -1002,92 +1532,113 @@ def reveal_backup_password(conn, user: dict, backup_id):
 
 
 def add_backup_to_pool(conn, user: dict, backup_id):
-    if user["role"] != "admin" and not user.get("can_manage_own_smtp"):
-        return False, "You do not have permission to add servers to the pool."
+    """Web SmtpBackupService::addToPool — ADMIN ONLY, creates a
+    GLOBAL-pool server (owner_user_id=NULL). Only 'available' backups,
+    or 'added' ones whose server is gone (added_smtp_server_id NULL),
+    can be added. Audited."""
+    if user["role"] != "admin":
+        return False, "Only an admin can add a backup to the pool."
     row = _row(conn, "SELECT * FROM smtp_server_backups WHERE id=?", (backup_id,))
     if not row:
         return False, "Backup not found."
-    if row["status"] == "added":
+    if row["status"] == "added" and row.get("added_smtp_server_id") is not None:
         return False, "This backup is already in the pool."
-    owner = None if user["role"] == "admin" else user["id"]
     cur = conn.execute(
         "INSERT INTO smtp_servers (owner_user_id, label, host, port, encryption,"
         " username, encrypted_password, from_email, from_name)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
-        (owner, row["label"], row["host"], row["port"], row["encryption"],
+        " VALUES (NULL,?,?,?,?,?,?,?,?)",
+        (row["label"], row["host"], row["port"], row["encryption"],
          row["username"], row["encrypted_password"], row["from_email"],
          row["from_name"]))
     conn.execute(
         "UPDATE smtp_server_backups SET status='added', added_smtp_server_id=?,"
         " added_at=CURRENT_TIMESTAMP WHERE id=?", (cur.lastrowid, backup_id))
+    _audit(conn, user["id"], "smtp_backup_added_to_pool", "smtp_server_backup",
+           backup_id, {"smtp_server_id": cur.lastrowid})
     conn.commit()
     return True, "Backup added to the SMTP pool."
 
 
 def bulk_add_backups_to_pool(conn, user: dict, backup_ids):
-    """Web: POST /api/smtp-backup/bulk-add-to-pool.php — adds each
-    selected backup to the pool, counts successes."""
-    added, skipped = 0, 0
-    for bid in backup_ids:
-        ok, _msg = add_backup_to_pool(conn, user, bid)
+    """Web: POST /api/smtp-backup/bulk-add-to-pool.php — max 200 ids,
+    per-item results with failures[] (id + message). Returns
+    (added, skipped, failures)."""
+    ids = list(backup_ids or [])[:200]
+    added, skipped, failures = 0, 0, []
+    for bid in ids:
+        ok, msg = add_backup_to_pool(conn, user, bid)
         if ok:
             added += 1
         else:
             skipped += 1
-    return added, skipped
+            failures.append({"id": bid, "message": msg})
+    return added, skipped, failures
 
 
 def delete_smtp_backup(conn, user: dict, backup_id):
+    """Web: POST /api/smtp-backup/delete.php — admin only (AdminMiddleware)."""
+    if user["role"] != "admin":
+        return False
     row = _row(conn, "SELECT * FROM smtp_server_backups WHERE id=?", (backup_id,))
     if not row:
         return False
-    if user["role"] != "admin" and row["contributor_user_id"] != user["id"]:
-        return False
     cur = conn.execute("DELETE FROM smtp_server_backups WHERE id=?", (backup_id,))
+    _audit(conn, user["id"], "smtp_backup_deleted", "smtp_server_backup", backup_id)
     conn.commit()
     return cur.rowcount > 0
 
 
 def import_backup_csv(conn, user: dict, path: str, as_contributor: bool = False):
-    """Backup template columns: label,host,port,encryption,username,password,
-    from_email,from_name,giver_name,giver_email."""
-    import csv
-    if not path.lower().endswith(".csv"):
-        return False, "Only .csv files are accepted.", 0
-    added = 0
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        headers = {h.strip().lower() for h in (reader.fieldnames or [])}
-        missing = {"label", "host", "username", "password", "from_email"} - headers
-        if missing:
-            return False, f"Missing required column(s): {', '.join(sorted(missing))}.", 0
-        for row in reader:
-            row = {(k or "").strip().lower(): (v or "").strip()
-                   for k, v in row.items()}
-            data = {"label": row.get("label", ""), "host": row.get("host", ""),
-                    "port": row.get("port") or "587",
-                    "encryption": row.get("encryption") or "tls",
-                    "username": row.get("username", ""),
-                    "password": row.get("password", ""),
-                    "from_email": row.get("from_email", ""),
-                    "from_name": row.get("from_name", "")}
-            if validate_server_input(data) or not data["password"]:
-                continue
-            name = row.get("giver_name") or user["name"]
-            email = row.get("giver_email") or user["email"]
-            contributor = user["id"] if as_contributor else None
+    """Two web endpoints, one function:
+    - import-mine (as_contributor=True, any logged-in user): every row
+      is forced to the actor as contributor; audit
+      smtp_backup_imported_by_contributor.
+    - admin import (as_contributor=False, admin only): every row needs
+      a valid giver_email; the contributor is resolved by email
+      (UserRepository::findByEmail, NULL if unknown); audit
+      smtp_backup_imported.
+    Both use the shared credential-file rules (5 MB / 5,000 rows /
+    aliases / encryption normalisation / first bad row fails the file)
+    and insert in one transaction."""
+    ok, err, rows = _read_credential_csv(path)
+    if not ok:
+        return False, err, 0
+    if not as_contributor and user["role"] != "admin":
+        return False, "Only an admin can import backups for other contributors.", 0
+    if not as_contributor:
+        for n, row in enumerate(rows, start=2):
+            giver = row.get("giver_email", "")
+            if not giver or "@" not in giver or len(giver) > 190:
+                return False, f"Row {n}: a valid giver_email is required.", 0
+    try:
+        for row in rows:
+            if as_contributor:
+                contributor, name, email = user["id"], user["name"], user["email"]
+            else:
+                found = conn.execute(
+                    "SELECT id FROM users WHERE email=?",
+                    (row["giver_email"].strip().lower(),)).fetchone()
+                contributor = found[0] if found else None
+                name = row.get("giver_name") or row["giver_email"]
+                email = row["giver_email"]
             conn.execute(
                 "INSERT INTO smtp_server_backups (contributor_user_id,"
                 " contributor_name, contributor_email, created_by_user_id, label,"
                 " host, port, encryption, username, encrypted_password, from_email,"
                 " from_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (contributor, name, email, user["id"], data["label"],
-                 data["host"], int(data["port"]), data["encryption"],
-                 data["username"], encrypt_secret(data["password"]),
-                 data["from_email"], data["from_name"] or None))
-            added += 1
-    conn.commit()
-    return True, f"{added} backup server(s) imported.", added
+                (contributor, name, email, user["id"], row["label"],
+                 row["host"], int(row["port"]), row["encryption"],
+                 row["username"], encrypt_secret(row["password"]),
+                 row["from_email"], row["from_name"] or None))
+        _audit(conn, user["id"],
+               "smtp_backup_imported_by_contributor" if as_contributor
+               else "smtp_backup_imported", "smtp_server_backup", None,
+               {"imported": len(rows)})
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        return False, f"Import failed, nothing was added: {exc}", 0
+    return True, f"{len(rows)} backup server(s) imported.", len(rows)
 
 
 # ---------------------------------------------------------------- settings

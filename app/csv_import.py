@@ -71,6 +71,9 @@ def analyze_csv(path: str, user_id: int, conn) -> dict:
         var_cols = {c: i for c, i in header_map.items() if _VAR_RE.match(c)}
 
         rows = list(reader)
+        # Web: blank rows are skipped entirely — not counted as data
+        # rows, not invalid, not part of the row cap.
+        rows = [r for r in rows if any((c or "").strip() for c in r)]
         if len(rows) > max_rows:
             return {"ok": False,
                     "error": f"This file has more than {max_rows} rows. "
@@ -91,13 +94,17 @@ def analyze_csv(path: str, user_id: int, conn) -> dict:
             seen[email] = True
             custom = {}
             for col, idx in var_cols.items():
+                # Web canonicalises every var spelling to variableN
+                # (var1 / var_1 / variable1 all become variable1), so
+                # {{variable1}} tokens match CSV-imported contacts.
+                key = "variable" + _VAR_RE.match(col).group(1)
                 if idx < len(row) and row[idx].strip():
-                    custom[col] = row[idx].strip()
+                    custom[key] = row[idx].strip()[:1000]
             valid[email] = {
                 "row": n, "email": email,
-                "first_name": (row[first_idx].strip() if first_idx is not None
+                "first_name": (row[first_idx].strip()[:100] if first_idx is not None
                                and first_idx < len(row) else "") or None,
-                "last_name": (row[last_idx].strip() if last_idx is not None
+                "last_name": (row[last_idx].strip()[:100] if last_idx is not None
                               and last_idx < len(row) else "") or None,
                 "custom_data": json.dumps(custom) if custom else None,
             }
@@ -122,6 +129,7 @@ def analyze_csv(path: str, user_id: int, conn) -> dict:
             "total_rows": len(rows),
             "suppressed_count": sum(1 for d in valid.values() if d["suppressed"]),
             "valid_count": len(valid),
+            "sample_valid": list(valid.values())[:10],
             "invalid": invalid[:DETAIL_CAP],
             "invalid_count": len(invalid),
             "duplicate_in_file": dup_file[:DETAIL_CAP],
@@ -134,10 +142,29 @@ def analyze_csv(path: str, user_id: int, conn) -> dict:
 
 def commit_rows(conn, user_id: int, valid_rows: list[dict],
                 list_id: int | None = None, existing_ids: list[int] | None = None,
-                ignore_existing: bool = False) -> dict:
+                ignore_existing: bool = False, new_list_name: str | None = None) -> dict:
     """Insert previewed valid rows; optionally add them to a list.
     Web (CsvImportService::commit): contacts that already existed are
-    ALSO added to the chosen list unless ignore_existing is set."""
+    ALSO added to the chosen list unless ignore_existing is set; a new
+    list can be created here (<=190, 409 if it exists); imported rows
+    get consent_source='csv_import'; the import is audit-logged
+    (contacts_csv_imported with imported/added/skipped counts)."""
+    if new_list_name:
+        name = new_list_name.strip()
+        if not name or len(name) > 190:
+            return {"created": 0, "skipped": 0, "ids": [],
+                    "added_existing_to_list": 0,
+                    "error": "Enter a list name up to 190 characters."}
+        clash = conn.execute(
+            "SELECT 1 FROM contact_lists WHERE user_id=? AND name=?",
+            (user_id, name)).fetchone()
+        if clash:
+            return {"created": 0, "skipped": 0, "ids": [],
+                    "added_existing_to_list": 0,
+                    "error": "A list with this name already exists."}
+        list_id = conn.execute(
+            "INSERT INTO contact_lists (user_id, name) VALUES (?,?)",
+            (user_id, name)).lastrowid
     created, skipped = 0, 0
     ids = []
     for data in valid_rows:
@@ -145,9 +172,12 @@ def commit_rows(conn, user_id: int, valid_rows: list[dict],
         try:
             cur = conn.execute(
                 "INSERT INTO contacts (user_id, email, first_name, last_name,"
-                " custom_data, status) VALUES (?,?,?,?,?,?)",
-                (user_id, data["email"], data.get("first_name"),
-                 data.get("last_name"), data.get("custom_data"), status))
+                " custom_data, status, consent_source, consent_timestamp)"
+                " VALUES (?,?,?,?,?,?,'csv_import',CURRENT_TIMESTAMP)",
+                (user_id, data["email"],
+                 (data.get("first_name") or "")[:100] or None,
+                 (data.get("last_name") or "")[:100] or None,
+                 data.get("custom_data"), status))
             ids.append(cur.lastrowid)
             created += 1
         except Exception:
@@ -164,6 +194,12 @@ def commit_rows(conn, user_id: int, valid_rows: list[dict],
                     "INSERT OR IGNORE INTO contact_list_members"
                     " (list_id, contact_id) VALUES (?,?)", (list_id, cid))
                 added_existing += cur.rowcount
+    conn.execute(
+        "INSERT INTO audit_logs (user_id, action, entity_type, metadata)"
+        " VALUES (?,?,?,?)",
+        (user_id, "contacts_csv_imported", "contact",
+         json.dumps({"imported": created, "added_to_list": added_existing,
+                     "skipped": skipped, "list_id": list_id})))
     conn.commit()
     return {"created": created, "skipped": skipped, "ids": ids,
-            "added_existing_to_list": added_existing}
+            "added_existing_to_list": added_existing, "list_id": list_id}

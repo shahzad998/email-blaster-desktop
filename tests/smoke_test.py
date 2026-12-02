@@ -6,6 +6,7 @@ template + personalisation render, SMTP server record + validation,
 campaign + recipients + queue worker against a mocked smtplib.SMTP
 (no real email is ever sent), pause/resume/cancel transitions.
 """
+import json
 import os
 import sys
 import tempfile
@@ -17,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import auth, services as svc  # noqa: E402
 from app.csv_import import analyze_csv, commit_rows  # noqa: E402
 from app.database import connect, init_db, TABLES  # noqa: E402
-from app.personalization import render  # noqa: E402
+from app.personalization import render, variables_for_contact  # noqa: E402
 from app.queue_worker import QueueWorker  # noqa: E402
 from app.smtp_sender import SmtpPool  # noqa: E402
 
@@ -135,11 +136,15 @@ class SmokeTest(unittest.TestCase):
         self.assertTrue(ok, msg)
         servers = svc.list_smtp_servers(self.conn, self.user)
         self.assertEqual(len(servers), 1)
-        # password is not stored in plain text
-        self.assertNotIn("secret", servers[0]["encrypted_password"])
-        # test connection via fake SMTP
+        # password material is never in the list output (web toArray)
+        self.assertNotIn("encrypted_password", servers[0])
+        # …but it IS stored, obfuscated, in the row itself
+        row = self.conn.execute("SELECT * FROM smtp_servers WHERE id=?",
+                                (sid,)).fetchone()
+        self.assertNotIn("secret", row["encrypted_password"])
+        # test connection via fake SMTP (needs the full row, password incl.)
         pool = SmtpPool(self.conn, smtp_class=FakeSMTP)
-        ok, msg = pool.test_connection(servers[0])
+        ok, msg = pool.test_connection(dict(row))
         self.assertTrue(ok, msg)
 
     def test_campaign_lifecycle_and_worker(self):
@@ -157,7 +162,10 @@ class SmokeTest(unittest.TestCase):
         ok, msg, camp_id = svc.create_campaign(self.conn, self.uid, {
             "name": "Launch", "subject": "Hi {{first_name}}",
             "sender_name": "MailerPro", "sender_email": "sender@example.com",
-            "html_body": "<p>Hello {{first_name}}</p>", "contact_list_id": lid})
+            "html_body": "<p>Hello {{first_name}}</p>", "contact_list_id": lid,
+            # Web default batch is 1, so 2 recipients land in different
+            # pacing waves; pass 25 so both are due in wave 0 here.
+            "batch_size": 25})
         self.assertTrue(ok, msg)
         # start requires draft; creates recipients + jobs
         ok, msg = svc.start_campaign(self.conn, self.uid, camp_id)
@@ -178,20 +186,28 @@ class SmokeTest(unittest.TestCase):
         camp = svc.get_campaign(self.conn, self.uid, camp_id)
         self.assertEqual(camp["status"], "completed")
         self.assertEqual(camp["sent_count"], 2)
-        # restart an ended campaign back to draft
-        ok, msg = svc.restart_campaign(self.conn, self.uid, camp_id)
+        # restart an ended campaign: web restartAsDraft creates a NEW
+        # "(Restart)" draft and the old run stays completed in history.
+        ok, msg, new_id = svc.restart_campaign(self.conn, self.uid, camp_id)
         self.assertTrue(ok, msg)
-        self.assertEqual(svc.get_campaign(self.conn, self.uid, camp_id)["status"], "draft")
-        # start again, then cancel before worker runs
-        ok, msg = svc.start_campaign(self.conn, self.uid, camp_id)
+        self.assertIsNotNone(new_id)
+        self.assertNotEqual(new_id, camp_id)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, camp_id)["status"], "completed")
+        new_camp = svc.get_campaign(self.conn, self.uid, new_id)
+        self.assertEqual(new_camp["status"], "draft")
+        self.assertEqual(new_camp["name"], "Launch (Restart)")
+        self.assertEqual(new_camp["subject"], "Hi {{first_name}}")
+        self.assertEqual(new_camp["contact_list_id"], lid)
+        # start the fresh draft again, then cancel before worker runs
+        ok, msg = svc.start_campaign(self.conn, self.uid, new_id)
         self.assertTrue(ok, msg)
-        ok, msg = svc.cancel_campaign(self.conn, self.uid, camp_id)
+        ok, msg = svc.cancel_campaign(self.conn, self.uid, new_id)
         self.assertTrue(ok, msg)
-        self.assertEqual(svc.get_campaign(self.conn, self.uid, camp_id)["status"], "cancelled")
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, new_id)["status"], "cancelled")
         worker.run_once()
         self.assertEqual(len(FakeSMTP.sent), 2)  # no new sends after cancel
         # retry on a cancelled campaign is rejected (web rule)
-        ok, _ = svc.retry_failed(self.conn, self.uid, camp_id)
+        ok, _ = svc.retry_failed(self.conn, self.uid, new_id)
         self.assertFalse(ok)
 
 
@@ -374,10 +390,13 @@ class ContactListFlowTest(unittest.TestCase):
         ok, _, b2 = svc.submit_smtp_backup(self.conn, self.user,
                                            dict(data, label="B2"))
         self.assertTrue(ok)
-        added, skipped = svc.bulk_add_backups_to_pool(self.conn, self.user, [b1, b2])
+        added, skipped, failures = svc.bulk_add_backups_to_pool(self.conn, self.user, [b1, b2])
         self.assertEqual((added, skipped), (2, 0))
-        added, skipped = svc.bulk_add_backups_to_pool(self.conn, self.user, [b1])
+        self.assertEqual(failures, [])
+        added, skipped, failures = svc.bulk_add_backups_to_pool(self.conn, self.user, [b1])
         self.assertEqual((added, skipped), (0, 1))
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["id"], b1)
 
     def test_export_csv_has_created_at_column(self):
         svc.create_contact(self.conn, self.uid, "ali@example.com", "Ali", "Khan")
@@ -455,6 +474,555 @@ class FormDialogMultilineTest(unittest.TestCase):
         self.assertEqual(dlg.result.get("html_body"), html)
         self.assertNotIn("html_bod", dlg.result)
         self.assertNotIn("plain_text_bod", dlg.result)
+
+
+class CampaignStartTest(unittest.TestCase):
+    """Web CampaignLifecycleService::start / start preview / restartAsDraft
+    and SmtpServerPool scope + LRU ordering, as cloned in services.py."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _list_with_contacts(self, name="Launch list", emails=("a@example.com", "b@example.com")):
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, name)
+        self.assertTrue(ok)
+        for email in emails:
+            ok, _, cid = svc.create_contact(self.conn, self.uid, email, "First", "Last")
+            self.assertTrue(ok)
+            svc.add_members(self.conn, self.uid, lid, [cid])
+        return lid
+
+    def _campaign(self, lid, batch_size=1, interval=30):
+        ok, msg, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi {{first_name}}",
+            "sender_name": "MailerPro", "sender_email": "sender@example.com",
+            "html_body": "<p>Hello {{first_name}}</p>", "contact_list_id": lid,
+            "batch_size": batch_size, "send_interval_seconds": interval})
+        self.assertTrue(ok, msg)
+        return cid
+
+    def _smtp(self, label="Test", who=None, active=True):
+        who = self.user if who is None else who
+        ok, msg, sid = svc.create_smtp_server(self.conn, who,
+                                              {"label": label, "host": "smtp.example.com", "port": "587",
+                                               "encryption": "tls", "username": "user", "password": "secret",
+                                               "from_email": "sender@example.com"})
+        self.assertTrue(ok, msg)
+        if not active:
+            self.conn.execute("UPDATE smtp_servers SET is_active=0 WHERE id=?", (sid,))
+            self.conn.commit()
+        return sid
+
+    def test_start_blocked_without_smtp(self):
+        lid = self._list_with_contacts()
+        cid = self._campaign(lid)
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertFalse(ok)
+        self.assertIn("SMTP", msg)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "draft")
+
+    def test_start_blocked_without_list(self):
+        self._smtp()
+        ok, _, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "NoList", "subject": "Hi",
+            "sender_name": "MailerPro", "sender_email": "sender@example.com",
+            "html_body": "<p>Hello</p>"})
+        self.assertTrue(ok)
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertFalse(ok)
+        self.assertIn("list", msg.lower())
+
+    def test_start_preview_shows_list_name_and_eligible_count(self):
+        self._smtp()
+        lid = self._list_with_contacts(emails=("a@example.com", "b@example.com", "c@example.com"))
+        cid = self._campaign(lid)
+        preview = svc.start_preview(self.conn, self.uid, cid)
+        self.assertEqual(preview["list_name"], "Launch list")
+        self.assertEqual(preview["member_count"], 3)
+        self.assertEqual(preview["eligible_count"], 3)
+        self.assertEqual(preview["smtp_server_count"], 1)
+        # unsubscribe one member: eligible drops, total members stays 3
+        row = self.conn.execute("SELECT id FROM contacts WHERE email='c@example.com'").fetchone()
+        ok, msg = svc.update_contact(self.conn, self.uid, row["id"], status="unsubscribed")
+        self.assertTrue(ok, msg)
+        preview = svc.start_preview(self.conn, self.uid, cid)
+        self.assertEqual(preview["member_count"], 3)
+        self.assertEqual(preview["eligible_count"], 2)
+
+    def test_pacing_staggers_available_at(self):
+        # 1 server x batch 1, interval 60: 3 recipients -> 3 waves, delays
+        # 0s, 60s, 120s. Nothing is burst; the worker sends only wave 0.
+        self._smtp()
+        lid = self._list_with_contacts(emails=("a@example.com", "b@example.com", "c@example.com"))
+        cid = self._campaign(lid, batch_size=1, interval=60)
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        jobs = [dict(r) for r in self.conn.execute(
+            "SELECT * FROM email_jobs WHERE campaign_id=? ORDER BY id", (cid,))]
+        self.assertEqual(len(jobs), 3)
+        # available_at is a "YYYY-MM-DD HH:MM:SS" timestamp: wave 0 due
+        # now, wave 1 due ~60 s later, wave 2 ~120 s later.
+        from datetime import datetime
+
+        def _ts(v):
+            return datetime.strptime(v, "%Y-%m-%d %H:%M:%S").timestamp()
+        base = _ts(jobs[0]["available_at"])
+        self.assertTrue(60 <= _ts(jobs[1]["available_at"]) - base < 120, jobs)
+        self.assertTrue(120 <= _ts(jobs[2]["available_at"]) - base < 180, jobs)
+        worker = QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+        worker.run_once()
+        self.assertEqual(len(FakeSMTP.sent), 1)  # only the due wave
+        camp = svc.get_campaign(self.conn, self.uid, cid)
+        self.assertEqual(camp["status"], "running")
+
+    def test_pool_own_only_and_lru(self):
+        # A second user's server must not be used by the admin's pool.
+        ok, msg, user2 = auth.create_user_by_admin(
+            self.conn, self.uid, "Second", "second@example.com", "password123", "user")
+        self.assertTrue(ok, msg)
+        user2 = auth.get_user(self.conn, user2["id"])
+        # A non-admin needs the SMTP permission to own servers (web
+        # SmtpAccessMiddleware); grant it so user2 can have a pool.
+        ok, msg = auth.set_smtp_permission(self.conn, self.uid, user2["id"], True)
+        self.assertTrue(ok, msg)
+        user2 = auth.get_user(self.conn, user2["id"])
+        s_own = self._smtp("Own")
+        s_other = self._smtp("Other", who=user2)
+        pool = SmtpPool(self.conn, self.uid, smtp_class=FakeSMTP)
+        self.assertEqual([s["id"] for s in pool.active_servers()], [s_own])
+        # LRU: mark own server used, add a second own server -> the
+        # never-used one comes first.
+        self.conn.execute("UPDATE smtp_servers SET last_used_at=1 WHERE id=?", (s_own,))
+        self.conn.commit()
+        s_own2 = self._smtp("Own2")
+        pool = SmtpPool(self.conn, self.uid, smtp_class=FakeSMTP)
+        self.assertEqual([s["id"] for s in pool.active_servers()], [s_own2, s_own])
+
+    def test_restart_creates_new_draft_keeps_old_run(self):
+        self._smtp()
+        lid = self._list_with_contacts()
+        cid = self._campaign(lid, batch_size=25)
+        ok, _ = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok)
+        worker = QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+        worker.run_once()
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "completed")
+        ok, msg, new_id = svc.restart_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.assertIsNotNone(new_id)
+        self.assertNotEqual(new_id, cid)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "completed")
+        self.assertEqual(len(svc.campaign_recipients(self.conn, self.uid, cid)), 2)
+        new_camp = svc.get_campaign(self.conn, self.uid, new_id)
+        self.assertEqual(new_camp["status"], "draft")
+        self.assertEqual(new_camp["name"], "Launch (Restart)")
+        self.assertEqual(new_camp["total_recipients"], 0)
+
+
+class AuthGuardsTest(unittest.TestCase):
+    """Web auth guards: password_hash never leaves auth functions,
+    logout is audited, set-smtp-permission guards."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_user_dicts_have_no_password_hash(self):
+        ok, _, user = auth.authenticate(self.conn, "admin@example.com", "password123")
+        self.assertTrue(ok)
+        self.assertNotIn("password_hash", user)
+        self.assertNotIn("password_hash", auth.get_user(self.conn, self.uid))
+        self.assertNotIn("password_hash", auth.list_users(self.conn)[0])
+
+    def test_logout_is_audited(self):
+        auth.logout(self.conn, self.uid)
+        row = self.conn.execute(
+            "SELECT * FROM audit_logs WHERE action='logout' AND user_id=?", (self.uid,)).fetchone()
+        self.assertIsNotNone(row)
+
+    def test_set_smtp_permission_guards(self):
+        ok, msg, user2 = auth.create_user_by_admin(
+            self.conn, self.uid, "Second", "second@example.com", "password123", "user")
+        self.assertTrue(ok, msg)
+        # target not found
+        ok, msg = auth.set_smtp_permission(self.conn, self.uid, 9999, True)
+        self.assertFalse(ok)
+        # admin target
+        ok, msg = auth.set_smtp_permission(self.conn, self.uid, self.uid, True)
+        self.assertFalse(ok)
+        # self-change (non-admin acting on self)
+        ok, msg = auth.set_smtp_permission(self.conn, user2["id"], user2["id"], True)
+        self.assertFalse(ok)
+        # non-admin cannot change others either
+        ok, msg = auth.set_smtp_permission(self.conn, user2["id"], self.uid, True)
+        self.assertFalse(ok)
+        # admin grants a normal user
+        ok, msg = auth.set_smtp_permission(self.conn, self.uid, user2["id"], True)
+        self.assertTrue(ok, msg)
+        self.assertEqual(auth.get_user(self.conn, user2["id"])["can_manage_own_smtp"], 1)
+
+    def test_registered_user_is_public_dict(self):
+        # Registration is closed after the first account (web default), so
+        # a second account comes via admin create — it must also be
+        # returned without password_hash.
+        ok, msg, user = auth.create_user_by_admin(
+            self.conn, self.uid, "Third", "third@example.com", "password123", "user")
+        self.assertTrue(ok, msg)
+        self.assertNotIn("password_hash", user)
+
+
+class FailingSMTP(FakeSMTP):
+    """SMTP stand-in whose login always fails with a server-level error."""
+
+    def login(self, user, password):
+        raise ConnectionError("Connection refused")
+
+
+class AuditRound2Test(unittest.TestCase):
+    """Gaps from the second audit round (contacts/templates/SMTP/backup
+    + campaigns/queue auditors): From/Reply-To, cancel pending-only,
+    CSV var canonicalisation, template/list validation, backup
+    permissions, SMTP import fidelity, test-connection side effects."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _smtp(self, label="Test", who=None):
+        who = self.user if who is None else who
+        ok, msg, sid = svc.create_smtp_server(self.conn, who,
+                                              {"label": label, "host": "smtp.example.com",
+                                               "port": "587", "encryption": "tls",
+                                               "username": "user", "password": "secret",
+                                               "from_email": "sender@example.com"})
+        self.assertTrue(ok, msg)
+        return sid
+
+    def _list_with_contacts(self, emails=("a@example.com", "b@example.com")):
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "Launch list")
+        self.assertTrue(ok)
+        for email in emails:
+            ok, _, cid = svc.create_contact(self.conn, self.uid, email, "First", "Last")
+            self.assertTrue(ok)
+            svc.add_members(self.conn, self.uid, lid, [cid])
+        return lid
+
+    def test_from_is_server_identity_reply_to_is_campaign_sender(self):
+        self._smtp()
+        lid = self._list_with_contacts()
+        ok, msg, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi",
+            "sender_name": "Brand News", "sender_email": "brand@example.com",
+            "html_body": "<p>Hello</p>", "contact_list_id": lid, "batch_size": 25})
+        self.assertTrue(ok, msg)
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        worker = QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+        worker.run_once()
+        self.assertEqual(len(FakeSMTP.sent), 2)
+        # Web SmtpProvider: From = the SMTP server's identity, the
+        # campaign sender is Reply-To (never From).
+        self.assertIn("sender@example.com", FakeSMTP.sent[0]["From"])
+        self.assertNotIn("brand@example.com", FakeSMTP.sent[0]["From"])
+        self.assertIn("brand@example.com", FakeSMTP.sent[0]["Reply-To"])
+
+    def test_cancel_cancels_pending_only(self):
+        self._smtp()
+        lid = self._list_with_contacts(emails=("a@example.com", "b@example.com", "c@example.com"))
+        ok, _, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi",
+            "sender_name": "MailerPro", "sender_email": "sender@example.com",
+            "html_body": "<p>Hello</p>", "contact_list_id": lid, "batch_size": 25})
+        self.assertTrue(ok)
+        ok, _ = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok)
+        # Simulate one job already in flight.
+        self.conn.execute("UPDATE email_jobs SET status='processing', locked_at='2026-12-02 00:00:00',"
+                          " locked_by='other-worker' WHERE campaign_id=? AND id="
+                          " (SELECT MIN(id) FROM email_jobs WHERE campaign_id=?)",
+                          (cid, cid))
+        self.conn.commit()
+        ok, msg = svc.cancel_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        states = [r[0] for r in self.conn.execute(
+            "SELECT status FROM email_jobs WHERE campaign_id=? ORDER BY id", (cid,))]
+        self.assertEqual(states, ["processing", "cancelled", "cancelled"])
+        self.assertIn("in flight will still complete", msg)
+
+    def test_csv_var_columns_canonicalised_to_variable_n(self):
+        path = os.path.join(self.tmp.name, "in.csv")
+        with open(path, "w", newline="") as f:
+            f.write("email,first_name,var1,var_2,variable3\n"
+                    "a@example.com,Ann,one,two,three\n")
+        result = analyze_csv(path, self.uid, self.conn)
+        self.assertTrue(result["ok"], result)
+        custom = json.loads(result["valid_rows"][0]["custom_data"])
+        self.assertEqual(custom, {"variable1": "one", "variable2": "two",
+                                  "variable3": "three"})
+        # …so {{variable1}} now renders for CSV-imported contacts.
+        self.assertEqual(render("Hi {{variable1}}", variables_for_contact(
+            {"first_name": "Ann", "last_name": "", "email": "a@example.com",
+             "custom_data": result["valid_rows"][0]["custom_data"]})), "Hi one")
+
+    def test_csv_blank_rows_are_skipped_not_invalid(self):
+        path = os.path.join(self.tmp.name, "in.csv")
+        with open(path, "w", newline="") as f:
+            f.write("email,first_name\n\na@example.com,Ann\n\nb@example.com,Bob\n")
+        result = analyze_csv(path, self.uid, self.conn)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["total_rows"], 2)
+        self.assertEqual(result["invalid_count"], 0)
+        self.assertEqual(result["valid_count"], 2)
+
+    def test_csv_commit_sets_consent_and_audits(self):
+        path = os.path.join(self.tmp.name, "in.csv")
+        with open(path, "w", newline="") as f:
+            f.write("email,first_name\na@example.com,Ann\n")
+        result = analyze_csv(path, self.uid, self.conn)
+        res = commit_rows(self.conn, self.uid, result["valid_rows"])
+        self.assertEqual(res["created"], 1)
+        row = self.conn.execute("SELECT * FROM contacts WHERE email='a@example.com'").fetchone()
+        self.assertEqual(row["consent_source"], "csv_import")
+        self.assertIsNotNone(row["consent_timestamp"])
+        audit = self.conn.execute(
+            "SELECT * FROM audit_logs WHERE action='contacts_csv_imported'").fetchone()
+        self.assertIsNotNone(audit)
+
+    def test_template_duplicate_names_loop_and_validation(self):
+        ok, _, tid = svc.create_template(self.conn, self.uid, "Welcome", "Hi", "<p>x</p>")
+        self.assertTrue(ok)
+        ok, msg, tid2 = svc.duplicate_template(self.conn, self.uid, tid)
+        self.assertTrue(ok, msg)
+        self.assertEqual(svc.list_templates(self.conn, self.uid)[0]["name"], "Welcome (Copy)")
+        ok, msg, tid3 = svc.duplicate_template(self.conn, self.uid, tid)
+        self.assertTrue(ok, msg)
+        names = {t["name"] for t in svc.list_templates(self.conn, self.uid)}
+        self.assertIn("Welcome (Copy) 2", names)
+        # duplicate name + missing html body are rejected (web 409 / required)
+        ok, msg, _ = svc.create_template(self.conn, self.uid, "Welcome", "Hi", "<p>x</p>")
+        self.assertFalse(ok)
+        ok, msg, _ = svc.create_template(self.conn, self.uid, "NoBody", "Hi", "   ")
+        self.assertFalse(ok)
+        self.assertIn("HTML body", msg)
+
+    def test_list_name_validation_and_duplicate(self):
+        ok, msg, _ = svc.create_contact_list(self.conn, self.uid, "x" * 191)
+        self.assertFalse(ok)
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "VIP")
+        self.assertTrue(ok)
+        ok, msg, _ = svc.create_contact_list(self.conn, self.uid, "VIP")
+        self.assertFalse(ok)
+        ok, msg = svc.update_contact_list(self.conn, self.uid, lid, "VIP")
+        self.assertTrue(ok)  # same name on the same list is fine
+
+    def test_create_contact_ignores_caller_status_and_sets_consent(self):
+        ok, msg, cid = svc.create_contact(self.conn, self.uid, "a@example.com",
+                                          "Ann", "A", status="bounced")
+        self.assertTrue(ok, msg)
+        row = self.conn.execute("SELECT * FROM contacts WHERE id=?", (cid,)).fetchone()
+        self.assertEqual(row["status"], "subscribed")  # web: not a create field
+        self.assertEqual(row["consent_source"], "manual_entry")
+        self.assertIsNotNone(row["consent_timestamp"])
+
+    def test_update_contact_no_changes_message(self):
+        ok, _, cid = svc.create_contact(self.conn, self.uid, "a@example.com", "Ann", "A")
+        self.assertTrue(ok)
+        ok, msg = svc.update_contact(self.conn, self.uid, cid,
+                                     first_name="Ann", last_name="A", status="subscribed")
+        self.assertTrue(ok)
+        self.assertEqual(msg, "No changes were made.")
+
+    def test_delete_many_contacts_caps_at_500(self):
+        ids = list(range(1, 502))
+        self.assertEqual(svc.delete_many_contacts(self.conn, self.uid, ids), 0)
+        ok, _, cid = svc.create_contact(self.conn, self.uid, "a@example.com", "Ann", "A")
+        self.assertTrue(ok)
+        self.assertEqual(svc.delete_many_contacts(self.conn, self.uid, [cid]), 1)
+
+    def test_smtp_list_scope_and_password_stripping(self):
+        self._smtp("Global")
+        ok, msg, user2 = auth.create_user_by_admin(
+            self.conn, self.uid, "Second", "second@example.com", "password123", "user")
+        self.assertTrue(ok, msg)
+        user2 = auth.get_user(self.conn, user2["id"])
+        # No permission: sees nothing (web 403).
+        self.assertEqual(svc.list_smtp_servers(self.conn, user2), [])
+        auth.set_smtp_permission(self.conn, self.uid, user2["id"], True)
+        user2 = auth.get_user(self.conn, user2["id"])
+        # With permission: own pool ONLY — never the global pool (web rule).
+        self._smtp("Own", who=user2)
+        mine = svc.list_smtp_servers(self.conn, user2)
+        self.assertEqual([s["label"] for s in mine], ["Own"])
+        self.assertNotIn("encrypted_password", mine[0])
+
+    def test_backup_add_to_pool_and_delete_are_admin_only(self):
+        data = {"label": "B1", "host": "smtp.example.com", "port": "587",
+                "encryption": "tls", "username": "u", "password": "secret",
+                "from_email": "a@b.com"}
+        ok, _, bid = svc.submit_smtp_backup(self.conn, self.user, data)
+        self.assertTrue(ok)
+        ok, msg, user2 = auth.create_user_by_admin(
+            self.conn, self.uid, "Second", "second@example.com", "password123", "user")
+        self.assertTrue(ok, msg)
+        user2 = auth.get_user(self.conn, user2["id"])
+        auth.set_smtp_permission(self.conn, self.uid, user2["id"], True)
+        user2 = auth.get_user(self.conn, user2["id"])
+        ok, msg = svc.add_backup_to_pool(self.conn, user2, bid)
+        self.assertFalse(ok)
+        self.assertFalse(svc.delete_smtp_backup(self.conn, user2, bid))
+        # Admin: added to the GLOBAL pool (owner NULL), audited.
+        ok, msg = svc.add_backup_to_pool(self.conn, self.user, bid)
+        self.assertTrue(ok, msg)
+        server = self.conn.execute(
+            "SELECT * FROM smtp_servers WHERE label='B1'").fetchone()
+        self.assertIsNone(server["owner_user_id"])
+        audit = self.conn.execute(
+            "SELECT * FROM audit_logs WHERE action='smtp_backup_added_to_pool'").fetchone()
+        self.assertIsNotNone(audit)
+        self.assertTrue(svc.delete_smtp_backup(self.conn, self.user, bid))
+
+    def test_smtp_import_aliases_normalisation_and_fail_whole_file(self):
+        path = os.path.join(self.tmp.name, "servers.csv")
+        with open(path, "w", newline="") as f:
+            f.write("server_name,smtp_host,smtp_port,user,pass,sender_email,encryption\n"
+                    "Alias,smtp.example.com,587,u,secret,a@b.com,starttls\n")
+        ok, msg, n = svc.import_smtp_csv(self.conn, self.user, path)
+        self.assertTrue(ok, msg)
+        self.assertEqual(n, 1)
+        row = self.conn.execute("SELECT * FROM smtp_servers WHERE label='Alias'").fetchone()
+        self.assertEqual(row["host"], "smtp.example.com")
+        self.assertEqual(row["encryption"], "tls")  # starttls -> tls
+        # One bad row fails the whole file: nothing is imported.
+        bad = os.path.join(self.tmp.name, "bad.csv")
+        with open(bad, "w", newline="") as f:
+            f.write("label,host,port,username,password,from_email\n"
+                    "Good,smtp.example.com,587,u,secret,a@b.com\n"
+                    "Bad,,587,u,secret,a@b.com\n")
+        ok, msg, n = svc.import_smtp_csv(self.conn, self.user, bad)
+        self.assertFalse(ok)
+        self.assertIn("Row 3", msg)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM smtp_servers WHERE label='Good'").fetchone()[0], 0)
+
+    def test_backup_import_mine_vs_admin_giver(self):
+        path = os.path.join(self.tmp.name, "backups.csv")
+        with open(path, "w", newline="") as f:
+            f.write("label,host,port,username,password,from_email,giver_name,giver_email\n"
+                    "Mine,smtp.example.com,587,u,secret,a@b.com,Giver,giver@example.com\n")
+        # import-mine forces the actor as contributor, ignoring giver_*.
+        ok, msg, n = svc.import_backup_csv(self.conn, self.user, path, as_contributor=True)
+        self.assertTrue(ok, msg)
+        row = self.conn.execute("SELECT * FROM smtp_server_backups WHERE label='Mine'").fetchone()
+        self.assertEqual(row["contributor_user_id"], self.uid)
+        self.assertEqual(row["contributor_email"], "admin@example.com")
+        # Admin import attributes the row to the giver (unknown email -> NULL id).
+        ok, msg, n = svc.import_backup_csv(self.conn, self.user, path, as_contributor=False)
+        self.assertTrue(ok, msg)
+        rows = self.conn.execute(
+            "SELECT * FROM smtp_server_backups WHERE label='Mine' ORDER BY id").fetchall()
+        self.assertIsNone(rows[1]["contributor_user_id"])
+        self.assertEqual(rows[1]["contributor_email"], "giver@example.com")
+        # Missing giver_email fails the admin import entirely.
+        bad = os.path.join(self.tmp.name, "bad.csv")
+        with open(bad, "w", newline="") as f:
+            f.write("label,host,port,username,password,from_email\n"
+                    "NoGiver,smtp.example.com,587,u,secret,a@b.com\n")
+        ok, msg, n = svc.import_backup_csv(self.conn, self.user, bad, as_contributor=False)
+        self.assertFalse(ok)
+        self.assertIn("giver_email", msg)
+
+    def test_connection_records_failure_and_quarantines(self):
+        sid = self._smtp()
+        row = dict(self.conn.execute("SELECT * FROM smtp_servers WHERE id=?", (sid,)).fetchone())
+        pool = SmtpPool(self.conn, smtp_class=FailingSMTP)
+        for _ in range(3):
+            ok, msg = pool.test_connection(row)
+            self.assertFalse(ok)
+            row = dict(self.conn.execute("SELECT * FROM smtp_servers WHERE id=?", (sid,)).fetchone())
+        self.assertEqual(row["consecutive_failures"], 3)
+        self.assertEqual(row["status"], "quarantined")
+        # Web only resets counters on a successful test while the server
+        # is active — a quarantined server needs Reactivate first.
+        ok, msg = svc.reactivate_smtp_server(self.conn, self.user, sid)
+        self.assertTrue(ok, msg)
+        pool_ok = SmtpPool(self.conn, smtp_class=FakeSMTP)
+        ok, msg = pool_ok.test_connection(row)
+        self.assertTrue(ok, msg)
+        row = dict(self.conn.execute("SELECT * FROM smtp_servers WHERE id=?", (sid,)).fetchone())
+        self.assertEqual(row["consecutive_failures"], 0)
+
+    def test_delete_campaign_blocked_while_sending(self):
+        self._smtp()
+        lid = self._list_with_contacts()
+        ok, _, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi",
+            "sender_name": "MailerPro", "sender_email": "sender@example.com",
+            "html_body": "<p>Hello</p>", "contact_list_id": lid, "batch_size": 25})
+        self.assertTrue(ok)
+        svc.start_campaign(self.conn, self.uid, cid)
+        # A paused campaign is deletable by status — but not while an
+        # email is in flight (web: same status guard + processing check).
+        self.conn.execute("UPDATE campaigns SET status='paused' WHERE id=?", (cid,))
+        self.conn.execute("UPDATE email_jobs SET status='processing' WHERE campaign_id=?", (cid,))
+        self.conn.commit()
+        ok, msg = svc.delete_campaign(self.conn, self.uid, cid)
+        self.assertFalse(ok)
+        self.assertIn("currently sending", msg)
+
+    def test_attachment_mime_sniffed_and_no_draft_gate(self):
+        import os as _os
+        pdf = _os.path.join(self.tmp.name, "real.pdf")
+        with open(pdf, "wb") as f:
+            f.write(b"%PDF-1.4 fake pdf content")
+        ok, _, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi",
+            "sender_name": "MailerPro", "sender_email": "sender@example.com",
+            "html_body": "<p>Hello</p>"})
+        self.assertTrue(ok)
+        ok, msg, aid = svc.add_attachment(self.conn, self.uid, cid, pdf)
+        self.assertTrue(ok, msg)
+        row = self.conn.execute("SELECT * FROM attachments WHERE id=?", (aid,)).fetchone()
+        self.assertEqual(row["mime_type"], "application/pdf")
+        # A renamed file is caught by content sniffing, not the extension.
+        fake = _os.path.join(self.tmp.name, "fake.pdf")
+        with open(fake, "wb") as f:
+            f.write(b"just plain text, not a pdf")
+        ok, msg, aid2 = svc.add_attachment(self.conn, self.uid, cid, fake)
+        self.assertTrue(ok, msg)
+        row = self.conn.execute("SELECT * FROM attachments WHERE id=?", (aid2,)).fetchone()
+        self.assertEqual(row["mime_type"], "text/plain")
+        # No draft-only gate: attachments can be added once started too.
+        self.conn.execute("UPDATE campaigns SET status='paused' WHERE id=?", (cid,))
+        self.conn.commit()
+        ok, msg, _ = svc.add_attachment(self.conn, self.uid, cid, pdf)
+        self.assertTrue(ok, msg)
 
 
 if __name__ == "__main__":

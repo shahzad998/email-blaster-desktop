@@ -106,8 +106,13 @@ class SmtpServersPage(ttk.Frame):
         s = self._selected()
         if not s:
             return
-        ok, msg = SmtpPool(self.app.conn).test_connection(s)
+        full = svc.get_smtp_server(self.app.conn, self.app.user, s["id"])
+        if not full:
+            error(self, "Server not found.")
+            return
+        ok, msg = SmtpPool(self.app.conn).test_connection(full)
         (info if ok else error)(self, msg)
+        self.refresh()
 
     def reactivate(self):
         s = self._selected()
@@ -137,6 +142,9 @@ class SmtpBackupPage(ttk.Frame):
         self.count_label = ttk.Label(top, text="")
         self.count_label.pack(side="left", padx=10)
         ttk.Button(top, text="Import CSV", command=self.import_csv).pack(side="right", padx=2)
+        if app.user["role"] == "admin":
+            ttk.Button(top, text="Import CSV (as contributors)",
+                       command=self.import_csv_as_contributors).pack(side="right", padx=2)
         ttk.Button(top, text="+ Submit Server", style="Accent.TButton", command=self.submit).pack(side="right", padx=2)
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right", padx=2)
         self.tree = make_tree(self, [("id", "ID"), ("label", "Label"), ("host", "Host"),
@@ -158,6 +166,13 @@ class SmtpBackupPage(ttk.Frame):
         for b in svc.list_smtp_backups(self.app.conn, self.app.user):
             self.tree.insert("", "end", values=(b["id"], b["label"], b["host"], b["username"],
                                                 b["contributor_name"], b["status"]))
+        contributors = svc.backup_contributors(self.app.conn, self.app.user)
+        if contributors:
+            summary = "; ".join(
+                f"{c['contributor_name']} ({c['server_count']})" for c in contributors[:6])
+            self.count_label.config(
+                text=f"My contributions: {svc.my_backup_count(self.app.conn, self.app.user['id'])}"
+                     f"   ·   Contributors: {summary}")
 
     def _selected(self):
         ids = selected_ids(self.tree)
@@ -193,13 +208,17 @@ class SmtpBackupPage(ttk.Frame):
         self.refresh()
 
     def bulk_add_to_pool(self):
-        """Web: 'Add Selected to SMTP Pool (n)' bulk button."""
+        """Web: 'Add Selected to SMTP Pool (n)' bulk button — max 200,
+        per-item failures reported."""
         ids = selected_ids(self.tree)
         if not ids:
             warn(self, "Select at least one backup server (Ctrl+click for several).")
             return
-        added, skipped = svc.bulk_add_backups_to_pool(self.app.conn, self.app.user, ids)
-        info(self, f"Added {added} server(s) to the pool; {skipped} skipped (already added or no permission).")
+        added, skipped, failures = svc.bulk_add_backups_to_pool(self.app.conn, self.app.user, ids)
+        msg = f"Added {added} server(s) to the pool; {skipped} skipped (already added or no permission)."
+        if failures:
+            msg += "\n" + "\n".join(f"#{f['id']}: {f['message']}" for f in failures[:5])
+        info(self, msg)
         self.refresh()
 
     def delete(self):
@@ -207,15 +226,28 @@ class SmtpBackupPage(ttk.Frame):
         if not b:
             return
         if confirm(self, f"Delete backup '{b['label']}'?"):
-            svc.delete_smtp_backup(self.app.conn, self.app.user, b["id"])
+            if not svc.delete_smtp_backup(self.app.conn, self.app.user, b["id"]):
+                error(self, "Only an admin can delete a backup.")
             self.refresh()
 
     def import_csv(self):
+        """Web has two imports: import-mine (rows become MY
+        contributions) for everyone, and the admin import (rows
+        attributed to their giver_email) for admins."""
         path = filedialog.askopenfilename(filetypes=[("CSV files", "*.csv")])
         if not path:
             return
         ok, msg, _ = svc.import_backup_csv(self.app.conn, self.app.user, path,
                                            as_contributor=True)
+        (info if ok else error)(self, msg)
+        self.refresh()
+
+    def import_csv_as_contributors(self):
+        path = filedialog.askopenfilename(filetypes=[("CSV files", "*.csv")])
+        if not path:
+            return
+        ok, msg, _ = svc.import_backup_csv(self.app.conn, self.app.user, path,
+                                           as_contributor=False)
         (info if ok else error)(self, msg)
         self.refresh()
 
@@ -231,7 +263,7 @@ class UsersPage(ttk.Frame):
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right", padx=6)
         self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("email", "Email"),
                                      ("role", "Role"), ("smtp", "Can manage SMTP"),
-                                     ("status", "Status")], {"email": 260})
+                                     ("status", "Status"), ("joined", "Joined")], {"email": 260})
         btns = ttk.Frame(self)
         btns.pack(fill="x", pady=6)
         ttk.Button(btns, text="Toggle SMTP permission", command=self.toggle_smtp).pack(side="left", padx=2)
@@ -241,7 +273,8 @@ class UsersPage(ttk.Frame):
         clear_tree(self.tree)
         for u in auth.list_users(self.app.conn):
             self.tree.insert("", "end", values=(u["id"], u["name"], u["email"], u["role"],
-                                                "yes" if u["can_manage_own_smtp"] else "no", u["status"]))
+                                                "yes" if u["can_manage_own_smtp"] else "no",
+                                                u["status"], (u.get("created_at") or "")[:10]))
 
     def _selected(self):
         ids = selected_ids(self.tree)
@@ -257,7 +290,8 @@ class UsersPage(ttk.Frame):
             ("role", "Role", "combo", ["user", "admin"])], {"role": "user"}, self.app.pal)
         if not dlg.result:
             return
-        ok, msg, _ = auth.create_user_by_admin(self.app.conn, dlg.result["name"],
+        ok, msg, _ = auth.create_user_by_admin(self.app.conn, self.app.user["id"],
+                                               dlg.result["name"],
                                                dlg.result["email"], dlg.result["password"],
                                                dlg.result["role"])
         (info if ok else error)(self, msg)
@@ -267,10 +301,9 @@ class UsersPage(ttk.Frame):
         u = self._selected()
         if not u:
             return
-        auth.set_smtp_permission(self.app.conn, self.app.user["id"], u["id"],
-                                 not bool(u["can_manage_own_smtp"]))
-        info(self, f"SMTP permission for {u['email']} is now "
-                   f"{'granted' if not u['can_manage_own_smtp'] else 'revoked'}.")
+        ok, msg = auth.set_smtp_permission(self.app.conn, self.app.user["id"], u["id"],
+                                            not bool(u["can_manage_own_smtp"]))
+        (info if ok else error)(self, msg)
         self.refresh()
 
     def set_status(self):
@@ -298,11 +331,15 @@ class SettingsPage(ttk.Frame):
                            ("queue_max_attempts", "Max attempts per job (web default 5)"),
                            ("queue_lock_timeout_seconds", "Stale-job lock timeout, seconds (web default 300)"),
                            ("queue_max_backoff_minutes", "Max retry backoff, minutes (web default 30)"),
+                           ("csv_max_size_bytes", "CSV import max size, bytes (web default 5242880)"),
                            ("csv_max_rows", "CSV import max rows (web default 20000)")]:
             ttk.Label(self, text=label).pack(anchor="w", pady=(6, 2))
             var = tk.StringVar(value=str(cfg.get(key, "")))
             self.vars[key] = var
             ttk.Entry(self, textvariable=var, width=40).pack(anchor="w")
+        ttk.Label(self, text="Timezone (IANA name, e.g. Asia/Karachi — used for display only)").pack(anchor="w", pady=(6, 2))
+        self.tz_var = tk.StringVar(value=str(cfg.get("timezone", "UTC")))
+        ttk.Entry(self, textvariable=self.tz_var, width=40).pack(anchor="w")
         self.reg_var = tk.BooleanVar(value=bool(cfg.get("allow_registration")))
         ttk.Checkbutton(self, text="Allow open self-registration (web default: closed after first admin)",
                         variable=self.reg_var).pack(anchor="w", pady=12)
@@ -327,8 +364,65 @@ class SettingsPage(ttk.Frame):
                     error(self, f"{key} must be a number.")
                     return
         cfg["allow_registration"] = bool(self.reg_var.get())
+        tz = self.tz_var.get().strip()
+        if tz:
+            try:
+                from zoneinfo import ZoneInfo
+                ZoneInfo(tz)
+                cfg["timezone"] = tz
+            except Exception:
+                error(self, f"Unknown timezone: {tz}. Use an IANA name such as Asia/Karachi.")
+                return
         save_settings(cfg)
         info(self, "Settings saved. They apply to the next worker batch.")
+
+
+class StatusPage(ttk.Frame):
+    """Web public/status.php — diagnostics: Python version, DB connectivity
+    and table count, storage writability, settings/key files. Web shows it
+    without login; here it lives in the sidebar for convenience."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        ttk.Label(self, text="Status", font=("Segoe UI", 16, "bold")).pack(anchor="w", pady=(4, 12))
+        self.text = tk.Text(self, wrap="word", height=22, width=95)
+        self.text.pack(fill="both", expand=True)
+        ttk.Button(self, text="Refresh", command=self.refresh).pack(anchor="w", pady=6)
+
+    def refresh(self):
+        import os
+        import platform
+        import sqlite3
+        import sys
+
+        from ..config import ATTACHMENTS_DIR, BASE_DIR, DB_PATH, SETTINGS_PATH
+        lines = []
+        lines.append(f"Python {sys.version.split()[0]} (web status.php checks PHP version)")
+        lines.append(f"Platform: {platform.system()} {platform.release()}")
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            count = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                " AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+            tables = [r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+                " AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+            conn.close()
+            lines.append(f"Database: OK — {DB_PATH} ({count} tables: {', '.join(tables)})")
+        except Exception as exc:
+            lines.append(f"Database: ERROR — {exc}")
+        lines.append(f"Storage (attachments dir): "
+                     f"{'writable' if os.access(ATTACHMENTS_DIR, os.W_OK) else 'NOT writable'} — {ATTACHMENTS_DIR}")
+        lines.append(f"Settings file: {'present' if os.path.exists(SETTINGS_PATH) else 'missing (defaults in use)'} — {SETTINGS_PATH}")
+        key_path = os.path.join(BASE_DIR, ".smtp_key")
+        lines.append(f"SMTP key file: {'present' if os.path.exists(key_path) else 'not created yet (created when the first SMTP password is saved)'}")
+        lines.append(f"Worker: {'running' if getattr(self.app, 'worker', None) and self.app.worker.is_alive() else 'stopped'}")
+        lines.append(f"Signed in: {self.app.user['name']} ({self.app.user['email']}, {self.app.user['role']})")
+        self.text.config(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", "\n".join(lines))
+        self.text.config(state="disabled")
 
 
 class AnalyticsPage(ttk.Frame):

@@ -252,6 +252,11 @@ class ContactsPage(ttk.Frame):
             f"Already in contacts: {result['duplicate_in_db_count']}\n"
             "Only the valid new rows will be created. Suppressed emails are imported as unsubscribed."),
             wraplength=600, justify="left").pack(padx=12, pady=10)
+        sample = result.get("sample_valid") or []
+        if sample:
+            ttk.Label(win, text="Sample of valid rows (first 10): " +
+                      ", ".join(r["email"] for r in sample),
+                      wraplength=600, justify="left").pack(padx=12, pady=(0, 6))
         tree = make_tree(win, [("row", "Row"), ("email", "Email"), ("issue", "Issue")],
                          {"email": 280, "issue": 220})
         for r in result["invalid"]:
@@ -306,6 +311,28 @@ class ContactsPage(ttk.Frame):
             self.refresh()
         ttk.Button(btns, text="Commit import", style="Accent.TButton", command=commit).pack(side="right", padx=6)
         ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
+
+        def download_errors():
+            """Web contacts.js offers an import-errors.csv download of
+            the preview's invalid/duplicate rows."""
+            import csv
+            path = filedialog.asksaveasfilename(defaultextension=".csv",
+                                                initialfile="import-errors.csv",
+                                                filetypes=[("CSV", "*.csv")])
+            if not path:
+                return
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["row", "email", "issue"])
+                for r in result["invalid"]:
+                    w.writerow([r["row"], r["email"], r["reason"]])
+                for r in result["duplicate_in_file"]:
+                    w.writerow([r["row"], r["email"], "Duplicate in file"])
+                for r in result["duplicate_in_db"]:
+                    w.writerow([r["row"], r["email"], "Already in contacts"])
+            info(win, f"Error report saved to {path}.")
+        ttk.Button(btns, text="Download error report (.csv)",
+                   command=download_errors).pack(side="left", padx=4)
 
 
 class ContactListsPage(ttk.Frame):

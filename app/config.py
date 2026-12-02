@@ -24,6 +24,7 @@ DEFAULTS = {
     "csv_max_size_bytes": 5 * 1024 * 1024,
     "csv_max_rows": 20000,
     "allow_registration": False,  # web default: closed after first (admin) account
+    "timezone": "UTC",
     "attachment_max_file_bytes": 4 * 1024 * 1024,
     "attachment_max_total_bytes": 7 * 1024 * 1024,
 }

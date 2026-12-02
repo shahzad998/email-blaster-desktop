@@ -18,7 +18,7 @@ from ..database import connect, init_db
 from ..queue_worker import QueueWorker
 from .helpers import style_for
 from .pages_admin import (AnalyticsPage, SettingsPage, SmtpBackupPage,
-                          SmtpServersPage, UsersPage)
+                          SmtpServersPage, StatusPage, UsersPage)
 from .pages_audience import ContactListsPage, ContactsPage, TemplatesPage
 from .pages_campaigns import CampaignsPage, DashboardPage
 from .theme import palette
@@ -66,6 +66,7 @@ class App:
             ("Content", [("templates", "Email Templates", TemplatesPage)]),
             ("Insights", [("analytics", "Analytics", AnalyticsPage)]),
             ("Administration", self._admin_items()),
+            ("System", [("status", "Status", StatusPage)]),
         ]
         for group, items in groups:
             if not items:
@@ -106,6 +107,17 @@ class App:
     def show_page(self, key, contact_list_id=None):
         if key not in self.pages:
             return
+        # Web: every request revalidates the session against the user row
+        # (getCurrentUser loads from DB each time). A suspended admin lock
+        # also stops the desktop session here instead of letting it run on.
+        fresh = auth.get_user(self.conn, self.user["id"])
+        if fresh is None or fresh["status"] != "active":
+            from tkinter import messagebox
+            messagebox.showerror("Session ended",
+                                 "Your account is no longer active. You will be signed out.")
+            self.logout()
+            return
+        self.user = fresh
         if self.current:
             self.pages[self.current].pack_forget()
         self.current = key
@@ -128,8 +140,14 @@ class App:
             pass
 
     def logout(self):
-        # The Tk root cannot be reused after destroy, so logging out
-        # closes the app; relaunch with `python main.py` to sign in again.
+        # Web POST /api/auth/logout.php — audits "logout" before the
+        # session ends. The Tk root cannot be reused after destroy, so
+        # logging out closes the app; relaunch with `python main.py` to
+        # sign in again.
+        try:
+            auth.logout(self.conn, self.user["id"])
+        except Exception:
+            pass
         self.close()
 
     def close(self):

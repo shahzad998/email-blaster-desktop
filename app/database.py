@@ -245,6 +245,20 @@ def connect(db_path: str) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # Web mailerpro.sql UNIQUEs that CREATE TABLE IF NOT EXISTS cannot
+    # add to an existing database: one list/template name per user.
+    # (CREATE UNIQUE INDEX fails on a DB that already has duplicates —
+    # the service layer rejects duplicates first, so this is defence
+    # in depth; ignore the error rather than breaking first launch.)
+    for sql in (
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_lists_user_name"
+            " ON contact_lists(user_id, name)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_templates_user_name"
+            " ON email_templates(user_id, name)"):
+        try:
+            conn.execute(sql)
+        except Exception:
+            pass
     conn.commit()
 
 

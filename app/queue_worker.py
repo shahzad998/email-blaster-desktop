@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 from .config import load_settings
 from .personalization import render, variables_for_contact
-from .services import refresh_campaign_counts
+from .services import attachment_file_path, refresh_campaign_counts
 from .smtp_sender import SmtpPool
 
 
@@ -94,7 +94,6 @@ class QueueWorker(threading.Thread):
         return cur.rowcount
 
     def _process_batch(self, conn, campaign_id, cfg) -> dict:
-        batch = int(cfg["queue_batch_size"])
         max_attempts = int(cfg["queue_max_attempts"])
         max_backoff = int(cfg["queue_max_backoff_minutes"])
         delay = int(cfg["queue_send_delay_ms"]) / 1000.0
@@ -103,27 +102,51 @@ class QueueWorker(threading.Thread):
         if camp is None:
             return {"processed": 0, "sent": 0, "failed": 0}
         camp = dict(camp)
+        # Web QueueService: batch = campaign batch_size (1-200) * active
+        # server count — NOT the global queue_batch_size. The global
+        # batch_size is only the cron worker's own override default.
+        pool = self.smtp_factory(conn, camp["user_id"], camp.get("smtp_server_id"))
+        server_count = pool.active_server_count()
+        if server_count == 0:
+            return {"processed": 0, "sent": 0, "failed": 0,
+                    "note": "No active SMTP server configured."}
+        batch = max(1, min(int(camp.get("batch_size") or 1), 200)) * max(1, server_count)
+        # Web EmailJobRepository claim: ONE atomic UPDATE that marks the
+        # due jobs 'processing' (no SELECT-then-UPDATE race between two
+        # workers), then SELECT the claimed rows.
+        now = _now()
+        conn.execute(
+            "UPDATE email_jobs SET status='processing', locked_at=?,"
+            " locked_by=? WHERE id IN (SELECT id FROM email_jobs"
+            " WHERE campaign_id=? AND status='pending' AND available_at<=?"
+            " ORDER BY id LIMIT ?)",
+            (now, self._worker_id, campaign_id, now, batch))
+        conn.commit()
         jobs = conn.execute(
-            "SELECT * FROM email_jobs WHERE campaign_id=? AND status='pending'"
-            " AND available_at<=? ORDER BY id LIMIT ?",
-            (campaign_id, _now(), batch)).fetchall()
+            "SELECT * FROM email_jobs WHERE campaign_id=? AND status='processing'"
+            " AND locked_by=? ORDER BY id", (campaign_id, self._worker_id)).fetchall()
         if not jobs:
             return {"processed": 0, "sent": 0, "failed": 0}
-        pool = self.smtp_factory(conn, camp["user_id"], camp.get("smtp_server_id"))
         attachments = []
         for att in conn.execute(
                 "SELECT * FROM attachments WHERE campaign_id=?", (campaign_id,)):
-            attachments.append((att["storage_path"], att["original_filename"],
+            attachments.append((attachment_file_path(att), att["original_filename"],
                                 att["mime_type"]))
         sent = failed = 0
         for job in jobs:
             if self.stop_event.is_set():
                 break
+            # Web QueueService re-reads the campaign before EVERY send: if
+            # it was paused/cancelled since the batch was claimed, the
+            # claimed jobs go back to the queue (paused) or are cancelled.
+            current = conn.execute(
+                "SELECT status FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+            if current is None or current[0] not in ("queued", "running"):
+                self._release_processing(conn, campaign_id,
+                                         "pending" if current and current[0] == "paused"
+                                         else "cancelled")
+                break
             job = dict(job)
-            conn.execute(
-                "UPDATE email_jobs SET status='processing', locked_at=?,"
-                " locked_by=? WHERE id=?", (_now(), self._worker_id, job["id"]))
-            conn.commit()
             recip = conn.execute(
                 "SELECT * FROM campaign_recipients WHERE id=?",
                 (job["campaign_recipient_id"],)).fetchone()
@@ -144,7 +167,12 @@ class QueueWorker(threading.Thread):
             html = render(recip.get("html_body_override") or camp["html_body"], variables)
             plain = render(recip.get("plain_text_body_override")
                            or camp.get("plain_text_body"), variables)
-            ok, server_id, error = pool.send_email(
+            # The job's assigned SMTP server (round-robin at start time) is
+            # tried first for this send, like the web pool's preferred server.
+            job_pool = self.smtp_factory(
+                conn, camp["user_id"],
+                job.get("smtp_server_id") or camp.get("smtp_server_id"))
+            ok, server_id, error = job_pool.send_email(
                 camp.get("sender_name") or "", camp.get("sender_email") or "",
                 recip["email_snapshot"], subject, html, plain, attachments)
             attempts = int(job["attempts"]) + 1
@@ -153,21 +181,29 @@ class QueueWorker(threading.Thread):
                     "UPDATE email_jobs SET status='submitted', attempts=?,"
                     " completed_at=?, smtp_server_id=? WHERE id=?",
                     (attempts, _now(), server_id, job["id"]))
+                # Web recipient status after success is 'submitted' (not
+                # 'sent'); CampaignRepository::incrementSubmitted also bumps
+                # both submitted_count and sent_count (see refresh counts).
                 conn.execute(
-                    "UPDATE campaign_recipients SET status='sent', sent_at=?,"
+                    "UPDATE campaign_recipients SET status='submitted', sent_at=?,"
                     " smtp_server_id=?, provider_message_id=? WHERE id=?",
                     (_now(), server_id, None, recip["id"]))
                 sent += 1
             else:
-                message_rejected = not _is_transient(error)
+                # Web QueueService permanent-failure rule: message-rejected
+                # = the pool's lastUsedServerId is not null (the server
+                # accepted the connection, so the message/recipient is at
+                # fault) -> fail immediately, no retry. A server-level
+                # failure (server_id None) retries until max attempts.
+                message_rejected = server_id is not None
                 if message_rejected or attempts >= max_attempts:
                     conn.execute(
                         "UPDATE email_jobs SET status='failed', attempts=?,"
                         " completed_at=?, last_error=? WHERE id=?",
-                        (attempts, _now(), error[:500], job["id"]))
+                        (attempts, _now(), error[:2000], job["id"]))
                     conn.execute(
                         "UPDATE campaign_recipients SET status='failed',"
-                        " error_message=? WHERE id=?", (error[:500], recip["id"]))
+                        " error_message=? WHERE id=?", (error[:2000], recip["id"]))
                     failed += 1
                 else:
                     backoff = min(2 ** attempts, max_backoff)
@@ -176,12 +212,22 @@ class QueueWorker(threading.Thread):
                     conn.execute(
                         "UPDATE email_jobs SET status='pending', attempts=?,"
                         " available_at=?, last_error=? WHERE id=?",
-                        (attempts, available, error[:500], job["id"]))
+                        (attempts, available, error[:2000], job["id"]))
             conn.commit()
             refresh_campaign_counts(conn, campaign_id)
             if delay:
                 time.sleep(delay)
         return {"processed": len(jobs), "sent": sent, "failed": failed}
+
+    def _release_processing(self, conn, campaign_id, to_status):
+        """QueueService releaseProcessingForWorker — jobs this worker
+        claimed but did not send go back to 'pending' (paused) or are
+        'cancelled' (cancelled campaign)."""
+        conn.execute(
+            "UPDATE email_jobs SET status=?, pacing_reserved=0, locked_by=NULL,"
+            " locked_at=NULL WHERE campaign_id=? AND status='processing'"
+            " AND locked_by=?", (to_status, campaign_id, self._worker_id))
+        conn.commit()
 
     def _maybe_complete(self, conn, campaign_id):
         camp = conn.execute("SELECT * FROM campaigns WHERE id=?",
@@ -193,14 +239,12 @@ class QueueWorker(threading.Thread):
             " AND status IN ('pending','processing')", (campaign_id,)).fetchone()[0]
         if left:
             return
-        total = camp["total_recipients"] or 0
-        failed = conn.execute(
-            "SELECT COUNT(*) FROM campaign_recipients WHERE campaign_id=?"
-            " AND status='failed'", (campaign_id,)).fetchone()[0]
-        status = "failed" if (total and failed == total) else "completed"
+        # Web CampaignRepository::markCompletedIfFinished always sets
+        # 'completed' — even if every recipient failed (there is no worker
+        # path that sets campaign status 'failed').
         conn.execute(
-            "UPDATE campaigns SET status=?, completed_at=? WHERE id=?",
-            (status, _now(), campaign_id))
+            "UPDATE campaigns SET status='completed', completed_at=? WHERE id=?",
+            (_now(), campaign_id))
         conn.commit()
         refresh_campaign_counts(conn, campaign_id)
 
