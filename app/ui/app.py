@@ -42,14 +42,14 @@ class App:
 
         shell = ttk.Frame(root)
         shell.pack(fill="both", expand=True)
-        sidebar = tk.Frame(shell, width=220, bg="#292b2e")
+        sidebar = tk.Frame(shell, width=220, bg="#f8f8fb")
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
         tk.Label(sidebar, text=self.settings.get("app_name", "MailerPro"),
-                 bg="#292b2e", fg="#ffffff", font=("Segoe UI", 16, "bold")).pack(
+                 bg="#f8f8fb", fg=self.pal["accent"], font=("Segoe UI", 16, "bold")).pack(
                      anchor="w", padx=18, pady=(24, 4))
         tk.Label(sidebar, text=f"{user['name']}  ·  {user['role']}",
-                 bg="#292b2e", fg="#d1d5db", font=("Segoe UI", 9)).pack(
+                 bg="#f8f8fb", fg=self.pal["text2"], font=("Segoe UI", 9)).pack(
                      anchor="w", padx=18, pady=(0, 20))
 
         self.pages: dict[str, ttk.Frame] = {}
@@ -71,7 +71,7 @@ class App:
         for group, items in groups:
             if not items:
                 continue
-            tk.Label(sidebar, text=group.upper(), bg="#292b2e", fg="#aeb8c4",
+            tk.Label(sidebar, text=group.upper(), bg="#f8f8fb", fg=self.pal["muted"],
                      font=("Segoe UI", 8, "bold")).pack(
                          anchor="w", padx=18, pady=(12, 4))
             for key, label, cls in items:
@@ -85,7 +85,7 @@ class App:
                 btn.pack(fill="x", padx=10, pady=1)
                 self.buttons[key] = btn
         tk.Label(sidebar, text="Worker running  ·  Local database",
-                 bg="#292b2e", fg="#aeb8c4", font=("Segoe UI", 8)).pack(
+                 bg="#f8f8fb", fg=self.pal["muted"], font=("Segoe UI", 8)).pack(
                      side="bottom", anchor="w", padx=18, pady=(0, 8))
         ttk.Button(sidebar, text="Log out", style="Sidebar.TButton",
                    command=self.logout).pack(side="bottom", fill="x", padx=10, pady=10)

@@ -44,13 +44,14 @@ def style_for(root, pal: dict):
     st.configure("TButton", background=pal["panel_alt"], foreground=pal["text"],
                  bordercolor=pal["border"], font=("Segoe UI", 10), padding=6)
     st.map("TButton", background=[("active", pal["border"])])
-    st.configure("Sidebar.TButton", background="#292b2e", foreground="#e5e7eb",
+    st.configure("Sidebar.TButton", background="#f8f8fb", foreground=pal["text2"],
                  borderwidth=0, anchor="w", font=("Segoe UI", 10), padding=(12, 9))
-    st.map("Sidebar.TButton", background=[("active", "#373a3e")],
-           foreground=[("active", "#ffffff")])
-    st.configure("SidebarActive.TButton", background=pal["accent"], foreground="#ffffff",
+    st.map("Sidebar.TButton", background=[("active", "#efedfa")],
+           foreground=[("active", pal["accent"])])
+    st.configure("SidebarActive.TButton", background="#f8f8fb",
+                 foreground=pal["accent"],
                  borderwidth=0, anchor="w", font=("Segoe UI", 10, "bold"), padding=(12, 9))
-    st.map("SidebarActive.TButton", background=[("active", pal["accent_strong"])])
+    st.map("SidebarActive.TButton", background=[("active", "#efedfa")])
     st.configure("Accent.TButton", background=pal["accent"],
                  foreground=pal["accent_fg"], font=("Segoe UI", 10, "bold"))
     st.configure("TEntry", fieldbackground=pal["input"], foreground=pal["text"],

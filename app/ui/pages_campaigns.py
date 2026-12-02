@@ -9,6 +9,8 @@ from ..personalization import render
 from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
                       open_rendered_html_preview, selected_ids, warn)
 
+CARD_COLORS = ("#e8fbf8", "#fff0f1", "#f2ebff", "#fff2ee")
+
 
 class DashboardPage(ttk.Frame):
     def __init__(self, parent, app):
@@ -26,34 +28,30 @@ class DashboardPage(ttk.Frame):
         self.cards = ttk.Frame(self)
         self.cards.pack(fill="x", pady=(0, 18))
         self.card_labels = {}
-        for i, (key, color) in enumerate([
-                ("total", pal["accent"]), ("running", "#b7791f"),
-                ("completed", "#168047"), ("draft", "#586474")]):
+        for i, key in enumerate(["total", "running", "completed", "draft"]):
             title = key.replace("_", " ").title()
-            f = tk.Frame(self.cards, bg=pal["panel"], highlightbackground=pal["border"],
-                         highlightthickness=1, padx=18, pady=15)
+            card_bg = CARD_COLORS[i]
+            f = tk.Frame(self.cards, bg=card_bg, padx=18, pady=15)
             f.grid(row=0, column=i, padx=(0 if i == 0 else 10, 0), sticky="nsew")
             self.cards.columnconfigure(i, weight=1)
-            tk.Label(f, text=title, bg=pal["panel"], fg=pal["text2"],
+            tk.Label(f, text=title, bg=card_bg, fg=pal["text2"],
                      font=("Segoe UI", 9)).pack(anchor="w")
-            lab = tk.Label(f, text="0", bg=pal["panel"], fg=color,
+            lab = tk.Label(f, text="0", bg=card_bg, fg=pal["text"],
                            font=("Segoe UI", 23, "bold"))
             lab.pack(anchor="w", pady=(6, 0))
             self.card_labels[key] = lab
         # Web dashboard.php has a SECOND row of 4 cards.
         self.cards2 = ttk.Frame(self)
         self.cards2.pack(fill="x", pady=(0, 18))
-        for i, (key, color) in enumerate([
-                ("total_recipients", pal["accent"]), ("submitted", "#168047"),
-                ("failed", "#c2413b"), ("bounced", "#b45309")]):
+        for i, key in enumerate(["total_recipients", "submitted", "failed", "bounced"]):
             title = key.replace("_", " ").title()
-            f = tk.Frame(self.cards2, bg=pal["panel"], highlightbackground=pal["border"],
-                         highlightthickness=1, padx=18, pady=15)
+            card_bg = CARD_COLORS[i]
+            f = tk.Frame(self.cards2, bg=card_bg, padx=18, pady=15)
             f.grid(row=0, column=i, padx=(0 if i == 0 else 10, 0), sticky="nsew")
             self.cards2.columnconfigure(i, weight=1)
-            tk.Label(f, text=title, bg=pal["panel"], fg=pal["text2"],
+            tk.Label(f, text=title, bg=card_bg, fg=pal["text2"],
                      font=("Segoe UI", 9)).pack(anchor="w")
-            lab = tk.Label(f, text="0", bg=pal["panel"], fg=color,
+            lab = tk.Label(f, text="0", bg=card_bg, fg=pal["text"],
                            font=("Segoe UI", 23, "bold"))
             lab.pack(anchor="w", pady=(6, 0))
             self.card_labels[key] = lab
@@ -153,7 +151,7 @@ class DashboardPage(ttk.Frame):
             return
         values = list(self.chart_values.items())
         maximum = max((value for _, value in values), default=0) or 1
-        colors = [self.app.pal["accent"], "#b7791f", "#c2413b", "#586474"]
+        colors = [self.app.pal["accent"], "#f0784f", "#f3b551", "#5b40cc"]
         baseline = height - 34
         top = 24
         slot = width / len(values)
