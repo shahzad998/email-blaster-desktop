@@ -728,10 +728,49 @@ class CampaignsPage(ttk.Frame):
             reload(page["n"])
             self.refresh()
 
+        def clear_override():
+            """Delete the override (service: all-None falls back to the
+            campaign content). Same guards as the editor: paused
+            campaign, still-pending recipient."""
+            selection = tree.selection()
+            if not selection:
+                warn(win, "Select a recipient first.")
+                return
+            index = tree.index(selection[0])
+            recip = shown["items"][index] if 0 <= index < len(shown["items"]) else None
+            if not recip:
+                warn(win, "Select a recipient first.")
+                return
+            camp = svc.get_campaign(self.app.conn, self.app.user["id"], c["id"])
+            if camp["status"] != "paused":
+                error(win, "Pause the campaign before clearing an override.")
+                return
+            if recip["job_status"] != "pending":
+                error(win, "This email is no longer pending. Refresh the queue and try again.")
+                return
+            if not (recip.get("has_subject_override") or recip.get("has_html_body_override")
+                    or recip.get("has_plain_text_body_override")):
+                info(win, "This email has no custom content — it already uses the campaign content.")
+                return
+            if not confirm(win, f"Clear the custom content for {recip['email_snapshot']}?\n"
+                                "It will use the campaign subject and body again."):
+                return
+            ok, msg = svc.update_recipient_override(
+                self.app.conn, self.app.user["id"], c["id"], recip["id"],
+                subject_override=None, html_body_override=None,
+                plain_text_body_override=None)
+            if ok:
+                info(win, "Custom content cleared — this email now uses the campaign content.")
+            else:
+                error(win, msg)
+            reload(page["n"])
+            self.refresh()
+
         btns = ttk.Frame(win)
         btns.pack(fill="x", pady=6)
         ttk.Button(btns, text="Edit recipient email (paused campaigns only)",
                    command=edit_recipient).pack(side="left", padx=4)
+        ttk.Button(btns, text="Clear override", command=clear_override).pack(side="left", padx=4)
         ttk.Button(btns, text="Refresh", command=lambda: reload(page["n"])).pack(side="left", padx=4)
 
     def manage_attachments(self):

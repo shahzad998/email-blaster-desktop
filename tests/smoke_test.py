@@ -10,6 +10,8 @@ import json
 import os
 import sys
 import tempfile
+import tkinter as tk
+import types
 import unittest
 from unittest import mock
 
@@ -21,6 +23,8 @@ from app.database import connect, init_db, TABLES  # noqa: E402
 from app.personalization import render, variables_for_contact  # noqa: E402
 from app.queue_worker import QueueWorker, reserve_pacing  # noqa: E402
 from app.smtp_sender import SmtpPool  # noqa: E402
+from app.ui import pages_admin  # noqa: E402
+from app.ui.theme import palette  # noqa: E402
 
 
 class FakeSMTP:
@@ -1431,6 +1435,296 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertEqual(len(page2), 1)
         self.assertEqual({c["id"] for c in svc.list_campaigns(self.conn, self.uid)},
                          set(ids))
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class SmtpServersPageUiTest(unittest.TestCase):
+    """Step 1 — SMTP delete/edit verified at UI level, not just service
+    level: the real SmtpServersPage handlers are driven with stubbed
+    dialogs, and the DB row must actually disappear / change."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = types.SimpleNamespace(conn=self.conn, user=self.user,
+                                         pal=palette("light"))
+        self.page = pages_admin.SmtpServersPage(self.root, self.app)
+        self.page.pack()
+        self.calls = {"info": [], "error": [], "warn": []}
+        self._orig = {n: getattr(pages_admin, n)
+                      for n in ("info", "error", "warn", "confirm")}
+        pages_admin.info = lambda p, m, title="MailerPro": self.calls["info"].append(m)
+        pages_admin.error = lambda p, m, title="MailerPro": self.calls["error"].append(m)
+        pages_admin.warn = lambda p, m, title="MailerPro": self.calls["warn"].append(m)
+        pages_admin.confirm = lambda p, m, title="Confirm": True
+
+    def tearDown(self):
+        for name, fn in self._orig.items():
+            setattr(pages_admin, name, fn)
+        self.root.destroy()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _create(self, label="S1"):
+        ok, msg, sid = svc.create_smtp_server(self.conn, self.user, {
+            "label": label, "host": "smtp.example.com", "port": "587",
+            "encryption": "tls", "username": "u", "password": "secret",
+            "from_email": "s@example.com"})
+        self.assertTrue(ok, msg)
+        return sid
+
+    def _select_first_row(self):
+        self.page.refresh()
+        children = self.page.tree.get_children()
+        self.assertTrue(children, "tree should have a row")
+        self.page.tree.selection_set(children[0])
+
+    def test_ui_delete_removes_row_and_reports(self):
+        self._create()
+        self._select_first_row()
+        self.page.delete_server()
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM smtp_servers").fetchone()[0], 0)
+        self.assertEqual(len(self.page.tree.get_children()), 0)
+        self.assertTrue(any("deleted" in m.lower() for m in self.calls["info"]))
+
+    def test_ui_delete_without_selection_warns(self):
+        self._create()
+        self.page.refresh()
+        self.page.delete_server()
+        self.assertTrue(self.calls["warn"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM smtp_servers").fetchone()[0], 1)
+
+    def test_ui_edit_updates_fields_and_keeps_blank_password(self):
+        sid = self._create()
+        orig_pw = self.conn.execute(
+            "SELECT encrypted_password FROM smtp_servers WHERE id=?", (sid,)).fetchone()[0]
+        self._select_first_row()
+        orig_fields = pages_admin._smtp_fields
+        pages_admin._smtp_fields = lambda parent, app_, initial=None, require_password=True: {
+            "label": "S1-edited", "host": "mail.example.com", "port": "465",
+            "encryption": "ssl", "username": "u2", "password": "",
+            "from_email": "new@example.com", "from_name": "New",
+            "provider": "(other / custom)"}
+        try:
+            self.page.edit_server()
+        finally:
+            pages_admin._smtp_fields = orig_fields
+        row = self.conn.execute("SELECT * FROM smtp_servers WHERE id=?", (sid,)).fetchone()
+        self.assertEqual(row["label"], "S1-edited")
+        self.assertEqual(row["host"], "mail.example.com")
+        self.assertEqual(row["port"], 465)
+        self.assertEqual(row["encryption"], "ssl")
+        self.assertEqual(row["encrypted_password"], orig_pw, "blank password must keep the old one")
+        self.assertTrue(any("updated" in m.lower() for m in self.calls["info"]))
+
+    def test_ui_edit_without_selection_warns(self):
+        self._create()
+        self.page.refresh()
+        self.page.edit_server()
+        self.assertTrue(self.calls["warn"])
+
+
+class CrudRound4Test(unittest.TestCase):
+    """Round 4 — CRUD everywhere: backup edit, user edit/delete,
+    clear-override, remove-member reporting."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _backup_data(self, label="B1"):
+        return {"label": label, "host": "smtp.example.com", "port": "587",
+                "encryption": "tls", "username": "u", "password": "secret",
+                "from_email": "b@example.com"}
+
+    def _submit_backup(self, user=None, label="B1"):
+        ok, msg, bid = svc.submit_smtp_backup(self.conn, user or self.user,
+                                              self._backup_data(label))
+        self.assertTrue(ok, msg)
+        return bid
+
+    def _second_user(self):
+        ok, msg, u = auth.create_user_by_admin(
+            self.conn, self.uid, "Second", "second@example.com", "password123", "user")
+        self.assertTrue(ok, msg)
+        return auth.get_user(self.conn, u["id"])
+
+    # -- SMTP backup edit ---------------------------------------------------
+    def test_backup_edit_by_admin_updates_and_keeps_blank_password(self):
+        bid = self._submit_backup()
+        orig_pw = self.conn.execute(
+            "SELECT encrypted_password FROM smtp_server_backups WHERE id=?", (bid,)).fetchone()[0]
+        ok, msg = svc.update_smtp_backup(self.conn, self.user, bid, {
+            "label": "B1-edited", "host": "mail.example.com", "port": "465",
+            "encryption": "ssl", "username": "u2", "password": "",
+            "from_email": "new@example.com", "from_name": "New"})
+        self.assertTrue(ok, msg)
+        row = self.conn.execute("SELECT * FROM smtp_server_backups WHERE id=?", (bid,)).fetchone()
+        self.assertEqual((row["label"], row["host"], row["port"], row["encryption"]),
+                         ("B1-edited", "mail.example.com", 465, "ssl"))
+        self.assertEqual(row["encrypted_password"], orig_pw)
+        self.assertEqual(row["contributor_user_id"], self.uid, "contributor must not change")
+
+    def test_backup_edit_new_password_replaces(self):
+        bid = self._submit_backup()
+        orig_pw = self.conn.execute(
+            "SELECT encrypted_password FROM smtp_server_backups WHERE id=?", (bid,)).fetchone()[0]
+        ok, msg = svc.update_smtp_backup(self.conn, self.user, bid,
+                                         dict(self._backup_data(), password="newsecret"))
+        self.assertTrue(ok, msg)
+        row = self.conn.execute(
+            "SELECT encrypted_password FROM smtp_server_backups WHERE id=?", (bid,)).fetchone()[0]
+        self.assertNotEqual(row, orig_pw)
+
+    def test_backup_edit_permission_rules(self):
+        user2 = self._second_user()
+        bid = self._submit_backup(user=user2)
+        # contributor edits their own backup
+        ok, msg = svc.update_smtp_backup(self.conn, user2, bid,
+                                         dict(self._backup_data(), label="Mine-edited"))
+        self.assertTrue(ok, msg)
+        # another non-admin cannot edit someone else's backup
+        user3 = auth.get_user(self.conn, auth.create_user_by_admin(
+            self.conn, self.uid, "Third", "third@example.com", "password123", "user")[2]["id"])
+        ok, msg = svc.update_smtp_backup(self.conn, user3, bid,
+                                         dict(self._backup_data(), label="Nope"))
+        self.assertFalse(ok)
+        # admin edits any backup
+        ok, msg = svc.update_smtp_backup(self.conn, self.user, bid,
+                                         dict(self._backup_data(), label="Admin-edited"))
+        self.assertTrue(ok, msg)
+
+    def test_backup_edit_added_backup_notes_pool_unchanged(self):
+        bid = self._submit_backup()
+        ok, msg = svc.add_backup_to_pool(self.conn, self.user, bid)
+        self.assertTrue(ok, msg)
+        ok, msg = svc.update_smtp_backup(self.conn, self.user, bid,
+                                         dict(self._backup_data(), label="Renamed"))
+        self.assertTrue(ok, msg)
+        self.assertIn("pool", msg)
+        pool = self.conn.execute("SELECT label FROM smtp_servers").fetchone()
+        self.assertEqual(pool[0], "B1", "pool server keeps its own label")
+
+    # -- user edit / delete ---------------------------------------------------
+    def test_user_edit_updates_and_refuses_duplicate_email(self):
+        user2 = self._second_user()
+        ok, msg = auth.update_user_by_admin(self.conn, self.uid, user2["id"],
+                                            "Second Renamed", "second2@example.com", "admin")
+        self.assertTrue(ok, msg)
+        row = auth.get_user(self.conn, user2["id"])
+        self.assertEqual((row["name"], row["email"], row["role"]),
+                         ("Second Renamed", "second2@example.com", "admin"))
+        self.assertTrue(row["can_manage_own_smtp"], "promotion to admin grants SMTP access")
+        ok, msg = auth.update_user_by_admin(self.conn, self.uid, user2["id"],
+                                            "X", "admin@example.com", "user")
+        self.assertFalse(ok, "duplicate email must be refused")
+
+    def test_user_edit_demote_last_admin_refused(self):
+        ok, msg = auth.update_user_by_admin(self.conn, self.uid, self.uid,
+                                            "Admin", "admin@example.com", "user")
+        self.assertFalse(ok)
+        self.assertIn("last admin", msg)
+
+    def test_user_delete_removes_user_servers_and_sessions(self):
+        user2 = self._second_user()
+        auth.set_smtp_permission(self.conn, self.uid, user2["id"], True)
+        user2 = auth.get_user(self.conn, user2["id"])  # re-fetch: permission flag changed
+        ok, msg, sid = svc.create_smtp_server(self.conn, user2, {
+            "label": "U2", "host": "smtp.example.com", "port": "587",
+            "encryption": "tls", "username": "u", "password": "secret",
+            "from_email": "u2@example.com"})
+        self.assertTrue(ok, msg)
+        auth.create_session(self.conn, user2["id"], os.path.join(self.tmp.name, "s2.json"))
+        ok, msg = auth.delete_user_by_admin(self.conn, self.uid, user2["id"])
+        self.assertTrue(ok, msg)
+        self.assertIsNone(auth.get_user(self.conn, user2["id"]))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM smtp_servers WHERE owner_user_id=?", (user2["id"],)).fetchone()[0], 0)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM user_sessions WHERE user_id=?", (user2["id"],)).fetchone()[0], 0)
+
+    def test_user_delete_guards(self):
+        user2 = self._second_user()
+        ok, msg = auth.delete_user_by_admin(self.conn, self.uid, self.uid)
+        self.assertFalse(ok, "cannot delete yourself")
+        self.assertIn("own account", msg)
+        ok, msg = auth.delete_user_by_admin(self.conn, user2["id"], self.uid)
+        self.assertFalse(ok, "non-admin cannot delete users")
+        # deleting an admin is fine while another admin remains
+        ok, msg, _ = auth.create_user_by_admin(
+            self.conn, self.uid, "Admin2", "admin2@example.com", "password123", "admin")
+        self.assertTrue(ok, msg)
+        admin2 = auth.get_user(self.conn, _["id"])
+        ok, msg = auth.delete_user_by_admin(self.conn, admin2["id"], self.uid)
+        self.assertTrue(ok, msg)  # with two admins, deleting one is fine
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0], 1)
+        # the remaining admin is now the last admin: they cannot delete
+        # themselves, which is what protects the last admin in practice
+        # (the last-admin check in delete_user_by_admin is defence in depth)
+        ok, msg = auth.delete_user_by_admin(self.conn, admin2["id"], admin2["id"])
+        self.assertFalse(ok)
+        self.assertIn("own account", msg)
+
+    # -- clear override / remove member --------------------------------------
+    def _paused_campaign_with_recipient(self):
+        svc.create_smtp_server(self.conn, self.user, {
+            "label": "T", "host": "smtp.example.com", "port": "587",
+            "encryption": "tls", "username": "u", "password": "secret",
+            "from_email": "sender@example.com"})
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "Launch")
+        ok, _, cid = svc.create_contact(self.conn, self.uid, "a@example.com", "Ann", "A")
+        svc.add_members(self.conn, self.uid, lid, [cid])
+        ok, _, camp_id = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi {{first_name}}",
+            "sender_name": "S", "html_body": "<p>Hello</p>", "contact_list_id": lid})
+        self.assertTrue(ok)
+        self.assertTrue(svc.start_campaign(self.conn, self.uid, camp_id)[0])
+        self.assertTrue(svc.pause_campaign(self.conn, self.uid, camp_id)[0])
+        recip = svc.campaign_recipients(self.conn, self.uid, camp_id)[0]
+        return camp_id, recip
+
+    def test_clear_override_falls_back_to_campaign_content(self):
+        camp_id, recip = self._paused_campaign_with_recipient()
+        ok, msg = svc.update_recipient_override(
+            self.conn, self.uid, camp_id, recip["id"],
+            subject_override="Personal hi", html_body_override="<p>Just for you</p>")
+        self.assertTrue(ok, msg)
+        recip = svc.campaign_recipients(self.conn, self.uid, camp_id)[0]
+        self.assertEqual(recip["subject_override"], "Personal hi")
+        # Clear = all None → override columns back to NULL
+        ok, msg = svc.update_recipient_override(
+            self.conn, self.uid, camp_id, recip["id"],
+            subject_override=None, html_body_override=None, plain_text_body_override=None)
+        self.assertTrue(ok, msg)
+        recip = svc.campaign_recipients(self.conn, self.uid, camp_id)[0]
+        self.assertIsNone(recip["subject_override"])
+        self.assertIsNone(recip["html_body_override"])
+        editable, err = svc.recipient_for_edit(self.conn, self.uid, camp_id, recip["id"])
+        self.assertIsNotNone(editable)
+        self.assertEqual(editable["subject"], "Hi {{first_name}}", "prefill falls back to campaign")
+
+    def test_remove_member_reports(self):
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "L")
+        ok, _, cid = svc.create_contact(self.conn, self.uid, "a@example.com", "Ann", "A")
+        svc.add_members(self.conn, self.uid, lid, [cid])
+        self.assertTrue(svc.remove_member(self.conn, self.uid, lid, cid))
+        self.assertFalse(svc.remove_member(self.conn, self.uid, lid, cid))
 
 
 if __name__ == "__main__":

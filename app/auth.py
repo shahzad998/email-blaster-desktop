@@ -256,5 +256,68 @@ def set_user_status(conn, admin_id, user_id, status: str):
     return True
 
 
+def update_user_by_admin(conn, admin_id, user_id, name, email, role):
+    """Desktop-only (the web app has no user edit): an admin edits
+    another user's name, email and role. The password never changes
+    here. Demoting the last admin is refused."""
+    if not _require_admin(conn, admin_id):
+        return False, "Only an admin can edit users."
+    target = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if target is None:
+        return False, "User not found."
+    name, email = (name or "").strip(), (email or "").strip().lower()
+    if not name or len(name) > 150 or not EMAIL_RE.match(email) or len(email) > 190:
+        return False, "Name and a valid email are required."
+    if role not in ("user", "admin"):
+        return False, "Role must be user or admin."
+    if conn.execute("SELECT 1 FROM users WHERE email=? AND id!=?",
+                    (email, user_id)).fetchone():
+        return False, "Another account already uses that email."
+    if target["role"] == "admin" and role == "user":
+        admins = conn.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0]
+        if admins <= 1:
+            return False, "You cannot demote the last admin."
+    conn.execute(
+        "UPDATE users SET name=?, email=?, role=?,"
+        " can_manage_own_smtp=CASE WHEN ?='admin' THEN 1 ELSE can_manage_own_smtp END"
+        " WHERE id=?", (name, email, role, role, user_id))
+    conn.commit()
+    _audit(conn, admin_id, "user_updated", "user", user_id, {"role": role})
+    return True, "User updated."
+
+
+def delete_user_by_admin(conn, admin_id, user_id):
+    """Desktop-only (the web app has no user delete): an admin deletes
+    a user — never yourself, never the last admin. The user's own SMTP
+    servers are removed first (with the same reference clearing as
+    deleting a server directly) and their login sessions are revoked.
+    Contributed backups keep their stored contributor name/email;
+    the deleted user's campaigns, contacts and templates stay in the
+    database but belong to no visible account."""
+    if not _require_admin(conn, admin_id):
+        return False, "Only an admin can delete users."
+    if user_id == admin_id:
+        return False, "You cannot delete your own account."
+    target = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if target is None:
+        return False, "User not found."
+    if target["role"] == "admin":
+        admins = conn.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0]
+        if admins <= 1:
+            return False, "You cannot delete the last admin."
+    for (sid,) in conn.execute(
+            "SELECT id FROM smtp_servers WHERE owner_user_id=?", (user_id,)).fetchall():
+        conn.execute("UPDATE campaigns SET smtp_server_id=NULL WHERE smtp_server_id=?", (sid,))
+        conn.execute("UPDATE email_jobs SET smtp_server_id=NULL WHERE smtp_server_id=?", (sid,))
+        conn.execute("UPDATE campaign_recipients SET smtp_server_id=NULL WHERE smtp_server_id=?", (sid,))
+        conn.execute("DELETE FROM campaign_smtp_pacing WHERE smtp_server_id=?", (sid,))
+        conn.execute("DELETE FROM smtp_servers WHERE id=?", (sid,))
+    conn.execute("DELETE FROM user_sessions WHERE user_id=?", (user_id,))
+    conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+    _audit(conn, admin_id, "user_deleted", "user", user_id)
+    conn.commit()
+    return True, f"User '{target['name']}' deleted."
+
+
 def can_manage_smtp(user: dict) -> bool:
     return user["role"] == "admin" or bool(user.get("can_manage_own_smtp"))

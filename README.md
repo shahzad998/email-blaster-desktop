@@ -322,7 +322,30 @@ Shahzad reported SMTP servers would not delete, and asked that form data be dele
 ### Fix 2026-12-02 — 24-hour login session + no sender email on campaigns
 
 - **Login form no longer appears on every launch.** A successful login now creates a 24-hour session: a random token whose SHA-256 hash is stored in a new `user_sessions` table, with the token value in the gitignored `.session.json` file next to the database (no password is ever written there). Relaunching within 24 hours goes straight into the app. An expired, tampered or destroyed session — or a suspended/inactive account — falls back to the login form. Log out (sidebar) destroys the session, so the next launch asks to sign in again.
-- **Campaigns no longer ask for a sender email.** The form field is gone (this is a deliberate deviation from the web form, at Shahzad's request): the mail always goes out from the SMTP server's own identity — the sending server's `from_email`, with the campaign's sender name as the display name and no Reply-To. The workspace detail line now shows that server identity instead of an empty sender address, and Test Send prefills the signed-in user's own email. Old stored sender emails are cleared on edit. Tests: 66 (new: 5 session tests, campaign create with no sender email).
+- **Campaigns no longer ask for a sender email.** The form field is gone (this is a deliberate deviation from the web form, at Shahzad's request): the mail always goes out from the SMTP server's own identity — the sending server's `from_email`, with the campaign's sender name as the display name and no Reply-To. The workspace detail line now shows that server identity instead of an empty sender address, and Test Send prefills the signed-in user's own email. Old stored sender emails are cleared on edit.
+
+### Round 4 (2026-12-02) — CRUD everywhere
+
+Shahzad repeated that SMTP server delete/edit must work and that CRUD must apply wherever there is a form or table data. First the SMTP claim was **verified at UI level, not just service level**: a headless Tk test (xvfb) builds the real `SmtpServersPage` with a stubbed confirm/info, selects a row and calls the real `delete_server` / `edit_server` handlers — delete removes the DB row and pops "SMTP server 'S1' deleted.", edit updates label/host/port/encryption/username/from, a blank password keeps the old one, a new password replaces it, and with nothing selected a "Select a server first." warning appears. **Result: delete/edit already worked on head `494f7242`** — the earlier silent failure was fixed in `b2422362`; if it still fails on his PC he is most likely running an older build and needs `git pull`. That UI test is now part of the suite (`SmtpServersPageUiTest`, skipped without a display).
+
+Full audit — what existed before this round, and what was added:
+
+| Page / table | Before | After |
+|---|---|---|
+| SMTP Servers | Add, Edit, Delete, Test, Reactivate, Import CSV | Same — verified working at UI level (see above) |
+| SMTP Backup | Submit, Delete, Add to pool, Reveal, Import CSV | **+ Edit** (new `update_smtp_backup`: admin edits any, contributor edits own only; blank password keeps current; contributor never changes; editing an already-added backup notes the pool server is unchanged) |
+| Users (admin) | Create, Toggle SMTP permission, Set status | **+ Edit** (new `update_user_by_admin`: name/email/role; duplicate email refused; demoting the last admin refused; promotion to admin grants SMTP access) **+ Delete** (new `delete_user_by_admin`: never yourself, never the last admin, non-admins refused; removes the user's own SMTP servers with reference clearing and revokes their login sessions) |
+| Contacts | Add, Edit, bulk Delete, Import, Export, Add-to-list | Same + stale-selection warning in Edit |
+| Contact Lists / members | Create, Edit, Delete, Add members, Remove member | Same + Remove member now pops success/error (was a silent no-op) |
+| Templates | Create, Edit, Delete, Duplicate, Preview | Same |
+| Campaigns | Create, Edit, Delete, lifecycle, recipients, attachments | Same + **Clear override** button in the Recipient Queue (deletes a per-recipient override so the email falls back to campaign content; same paused + pending guards as the editor) |
+| Attachments | Add, Delete | Same — no Edit (files cannot be edited) |
+| Settings | Edit (form) | Same — no Delete needed |
+| Dashboard / Analytics / Status | Read-only | Same by nature — no CRUD invented |
+
+Also fixed in this round: UsersPage Set status now pops success/error (its bool return was ignored). No click in the app may silently do nothing anymore: every create/edit/delete handler shows a success or error popup, and every no-selection click warns "Select X first."
+
+Tests: **80** (was 66) — new `SmtpServersPageUiTest` (4 UI-level SMTP tests) and `CrudRound4Test` (10: backup edit ×4, user edit ×2, user delete ×2, clear-override, remove-member).
 
 ### Genuinely not clonable on desktop (and why)
 

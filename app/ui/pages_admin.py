@@ -154,7 +154,8 @@ class SmtpBackupPage(ttk.Frame):
                               {"label": 160, "host": 200, "contributor": 160})
         btns = ttk.Frame(self)
         btns.pack(fill="x", pady=6)
-        for label, fn in [("Reveal password (admin)", self.reveal),
+        for label, fn in [("Edit", self.edit_backup),
+                          ("Reveal password (admin)", self.reveal),
                           ("Add to pool", self.add_to_pool),
                           ("Add selected to pool", self.bulk_add_to_pool),
                           ("Delete", self.delete)]:
@@ -187,6 +188,18 @@ class SmtpBackupPage(ttk.Frame):
         r = _smtp_fields(self, self.app)
         if r:
             ok, msg, _ = svc.submit_smtp_backup(self.app.conn, self.app.user, r)
+            (info if ok else error)(self, msg)
+            self.refresh()
+
+    def edit_backup(self):
+        """Desktop-only (the web app has no backup edit): admin edits
+        any backup, a contributor edits only their own."""
+        b = self._selected()
+        if not b:
+            return
+        r = _smtp_fields(self, self.app, dict(b, password=""), require_password=False)
+        if r:
+            ok, msg = svc.update_smtp_backup(self.app.conn, self.app.user, b["id"], r)
             (info if ok else error)(self, msg)
             self.refresh()
 
@@ -269,6 +282,8 @@ class UsersPage(ttk.Frame):
                                      ("status", "Status"), ("joined", "Joined")], {"email": 260})
         btns = ttk.Frame(self)
         btns.pack(fill="x", pady=6)
+        ttk.Button(btns, text="Edit", command=self.edit_user).pack(side="left", padx=2)
+        ttk.Button(btns, text="Delete", command=self.delete_user).pack(side="left", padx=2)
         ttk.Button(btns, text="Toggle SMTP permission", command=self.toggle_smtp).pack(side="left", padx=2)
         ttk.Button(btns, text="Set status…", command=self.set_status).pack(side="left", padx=2)
 
@@ -300,6 +315,35 @@ class UsersPage(ttk.Frame):
         (info if ok else error)(self, msg)
         self.refresh()
 
+    def edit_user(self):
+        """Desktop-only (the web app has no user edit): name, email, role.
+        The password never changes here."""
+        u = self._selected()
+        if not u:
+            return
+        dlg = FormDialog(self, "Edit User", [
+            ("name", "Name", "text", None), ("email", "Email", "text", None),
+            ("role", "Role", "combo", ["user", "admin"])], u, self.app.pal)
+        if not dlg.result:
+            return
+        ok, msg = auth.update_user_by_admin(self.app.conn, self.app.user["id"], u["id"],
+                                            dlg.result["name"], dlg.result["email"],
+                                            dlg.result["role"])
+        (info if ok else error)(self, msg)
+        self.refresh()
+
+    def delete_user(self):
+        """Desktop-only (the web app has no user delete): never yourself,
+        never the last admin."""
+        u = self._selected()
+        if not u:
+            return
+        if confirm(self, f"Delete user '{u['name']}' ({u['email']})?\n"
+                         "Their own SMTP servers are removed too and their login sessions revoked."):
+            ok, msg = auth.delete_user_by_admin(self.app.conn, self.app.user["id"], u["id"])
+            (info if ok else error)(self, msg)
+            self.refresh()
+
     def toggle_smtp(self):
         u = self._selected()
         if not u:
@@ -317,7 +361,10 @@ class UsersPage(ttk.Frame):
             ("status", "Status", "combo", ["active", "inactive", "suspended"])],
             {"status": u["status"]}, self.app.pal)
         if dlg.result:
-            auth.set_user_status(self.app.conn, self.app.user["id"], u["id"], dlg.result["status"])
+            if auth.set_user_status(self.app.conn, self.app.user["id"], u["id"], dlg.result["status"]):
+                info(self, "User status updated.")
+            else:
+                error(self, "Could not update the user status.")
             self.refresh()
 
 

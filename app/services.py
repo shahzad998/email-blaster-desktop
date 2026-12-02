@@ -1637,6 +1637,40 @@ def submit_smtp_backup(conn, user: dict, data: dict):
     return True, "SMTP backup submitted. Thank you for contributing.", cur.lastrowid
 
 
+def update_smtp_backup(conn, user: dict, backup_id, data: dict):
+    """Desktop-only (the web app has no backup edit): an admin edits any
+    backup, a contributor edits only their own. Blank password keeps the
+    current one; contributor attribution never changes. Note: editing a
+    backup does NOT change a server already added to the pool from it —
+    that is a separate row; edit it on the SMTP Servers page."""
+    err = validate_server_input(data)
+    if err:
+        return False, err
+    row = _row(conn, "SELECT * FROM smtp_server_backups WHERE id=?", (backup_id,))
+    if not row:
+        return False, "Backup not found."
+    if user["role"] != "admin" and row["contributor_user_id"] != user["id"]:
+        return False, "You can only edit your own contributed backups."
+    if data.get("password") and len(data["password"]) > 10000:
+        return False, "Password must be at most 10000 characters."
+    password = (encrypt_secret(data["password"]) if data.get("password")
+                else row["encrypted_password"])
+    conn.execute(
+        "UPDATE smtp_server_backups SET label=?, host=?, port=?, encryption=?,"
+        " username=?, encrypted_password=?, from_email=?, from_name=?"
+        " WHERE id=?",
+        (data["label"].strip(), data["host"].strip(), int(data["port"]),
+         data["encryption"], data["username"].strip(), password,
+         data["from_email"].strip(), data.get("from_name") or None, backup_id))
+    _audit(conn, user["id"], "smtp_backup_updated", "smtp_server_backup", backup_id)
+    conn.commit()
+    msg = "Backup updated."
+    if row["status"] == "added":
+        msg += (" The server already added to the pool from this backup is"
+                " unchanged — edit it on the SMTP Servers page.")
+    return True, msg
+
+
 def reveal_backup_password(conn, user: dict, backup_id):
     if user["role"] != "admin":
         return False, "Only an admin can reveal a backup password.", None

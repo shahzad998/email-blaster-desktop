@@ -199,6 +199,7 @@ class ContactsPage(ttk.Frame):
         c = next((x for x in svc.list_contacts(self.app.conn, self.app.user["id"], limit=100000)
                   if x["id"] == ids[0]), None)
         if not c:
+            warn(self, "Contact not found. Refresh and try again.")
             return
         # Web: email is shown disabled in the edit form — it cannot change.
         dlg = FormDialog(self, f"Edit Contact — {c['email']}", [
@@ -450,7 +451,10 @@ class ContactListsPage(ttk.Frame):
         if not ids:
             warn(self, "Select a member in the members table.")
             return
-        svc.remove_member(self.app.conn, self.app.user["id"], lid, ids[0])
+        if svc.remove_member(self.app.conn, self.app.user["id"], lid, ids[0]):
+            info(self, "Member removed from the list.")
+        else:
+            error(self, "Member not found in this list.")
         self.refresh()
 
 
