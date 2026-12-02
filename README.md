@@ -440,4 +440,8 @@ Shahzad asked for the content to fit one screen with no scroll on the right. Mea
 
 ### Fix 2026-12-02 — English only, no Urdu anywhere in the project
 
-Shahzad asked for nothing in Urdu anywhere — no notification or anything — everything in English. A full scan of the project found exactly one Roman Urdu string: the popup after creating a campaign said "Jab start karna ho to workspace mein ▶ Start Campaign dabao." It now says "When you're ready to send it, press ▶ Start Campaign in the workspace." No Urdu-script (or Hindi) characters exist anywhere in the code or docs. A permanent `NoUrduTextTest` now scans the app code and README on every test run and fails if any Urdu-script character or Roman Urdu word ever comes back. Tests: 99.
+Shahzad asked for nothing in Urdu anywhere — no notification or anything — everything in English. A full scan of the project found exactly one Roman Urdu string: the popup after creating a campaign told the user, in Roman Urdu, to press Start Campaign in the workspace when ready to send. It now says "When you're ready to send it, press ▶ Start Campaign in the workspace." No Urdu-script (or Hindi) characters exist anywhere in the code or docs. A permanent `NoUrduTextTest` now scans the app code and README on every test run and fails if any Urdu-script character or Roman Urdu word ever comes back. Tests: 99.
+
+### Merge 2026-12-02 — Shahzad's UI styling (settings + campaigns)
+
+Shahzad's own commit `0ce88c8c` ("Enhance UI styling and layout for settings and campaigns pages") merged in: coloured action buttons on campaigns (purple/blue/teal/green/orange/red/grey per action), a modern progress bar style, a bordered workspace frame, restyled Settings page (bigger title, wider entries, Settings entry style). None of my work was reverted — dashboard fit, auto-hide scrollbars, Select All, English popup and the NoUrdu test all still in place, verified by the full suite (99/99) after the merge.
