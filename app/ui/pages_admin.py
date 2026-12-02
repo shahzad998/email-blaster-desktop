@@ -387,9 +387,24 @@ class UsersPage(ttk.Frame):
 
 class SettingsPage(ttk.Frame):
     def __init__(self, parent, app):
-        super().__init__(parent, padding=24)
+        super().__init__(parent)
         self.app = app
-        ttk.Label(self, text="Settings", font=("Segoe UI", 20, "bold")).pack(
+        footer = ttk.Frame(self, padding=(24, 12))
+        footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="Save Settings", style="Accent.TButton",
+                   command=self.save).pack(side="right")
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=(24, 8), pady=(24, 0))
+        canvas = tk.Canvas(body, bg=app.pal["panel"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        content = ttk.Frame(canvas)
+        window = canvas.create_window((0, 0), window=content, anchor="nw")
+        content.bind("<Configure>", lambda _event: canvas.configure(
+            scrollregion=canvas.bbox("all")))
+        ttk.Label(content, text="Settings", font=("Segoe UI", 20, "bold")).pack(
             anchor="w", pady=(0, 14))
         cfg = load_settings()
         self.vars = {}
@@ -401,28 +416,39 @@ class SettingsPage(ttk.Frame):
                            ("queue_max_backoff_minutes", "Max retry backoff, minutes (web default 30)"),
                            ("csv_max_size_bytes", "CSV import max size, bytes (web default 5242880)"),
                            ("csv_max_rows", "CSV import max rows (web default 20000)")]:
-            ttk.Label(self, text=label, foreground=app.pal["text2"]).pack(
+            ttk.Label(content, text=label, foreground=app.pal["text2"]).pack(
                 anchor="w", pady=(8, 3))
             var = tk.StringVar(value=str(cfg.get(key, "")))
             self.vars[key] = var
-            ttk.Entry(self, textvariable=var, width=48,
+            ttk.Entry(content, textvariable=var, width=48,
                       style="Settings.TEntry").pack(fill="x", pady=(0, 4))
-        ttk.Label(self, text="Timezone (IANA name, e.g. Asia/Karachi — used for display only)",
+        ttk.Label(content, text="Timezone (IANA name, e.g. Asia/Karachi — used for display only)",
                   foreground=app.pal["text2"]).pack(anchor="w", pady=(8, 3))
         self.tz_var = tk.StringVar(value=str(cfg.get("timezone", "UTC")))
-        ttk.Entry(self, textvariable=self.tz_var, width=48,
+        ttk.Entry(content, textvariable=self.tz_var, width=48,
                   style="Settings.TEntry").pack(fill="x", pady=(0, 4))
         self.reg_var = tk.BooleanVar(value=bool(cfg.get("allow_registration")))
-        ttk.Checkbutton(self, text="Allow open self-registration (web default: closed after first admin)",
+        ttk.Checkbutton(content, text="Allow open self-registration (web default: closed after first admin)",
                         variable=self.reg_var).pack(anchor="w", pady=10)
-        ttk.Button(self, text="Save Settings", style="Accent.TButton",
-                   command=self.save).pack(anchor="w", pady=(4, 10))
-        note = ttk.Label(self, text="Note: Brevo is not part of the desktop app — sending uses your SMTP pool only (see README). "
-                                    "SMTP passwords are stored obfuscated in email_blaster.db; keep that file private.",
+        note = ttk.Label(content, text="Note: Brevo is not part of the desktop app — sending uses your SMTP pool only (see README). "
+                                       "SMTP passwords are stored obfuscated in email_blaster.db; keep that file private.",
                          wraplength=700, justify="left")
         note.pack(anchor="w", pady=8)
-        self.bind("<Configure>", lambda event: note.configure(
-            wraplength=max(240, event.width - 48)))
+        def resize(event):
+            canvas.itemconfigure(window, width=event.width)
+            note.configure(wraplength=max(240, event.width - 24))
+        canvas.bind("<Configure>", resize)
+        canvas.bind("<MouseWheel>", lambda event: self._scroll(canvas, event))
+        self._bind_scroll(canvas, content)
+
+    def _bind_scroll(self, canvas, widget):
+        widget.bind("<MouseWheel>", lambda event: self._scroll(canvas, event))
+        for child in widget.winfo_children():
+            self._bind_scroll(canvas, child)
+
+    def _scroll(self, canvas, event):
+        canvas.yview_scroll(-int(event.delta / 120), "units")
+        return "break"
 
     def refresh(self):
         pass
