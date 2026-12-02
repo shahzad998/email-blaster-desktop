@@ -1,0 +1,50 @@
+"""MailerPro Desktop — configuration.
+
+Mirrors config/app.php from the web app (MailerPro / MailX).
+Defaults: queue batch 25, max attempts 5, lock timeout 300s,
+send delay 250 ms, max backoff 30 min, CSV max 5 MB / 20,000 rows.
+Settings are stored in settings.json next to main.py and edited
+from the Settings page (no .env needed on desktop).
+"""
+from __future__ import annotations
+
+import json
+import os
+
+APP_NAME = "MailerPro"
+APP_VERSION = "1.0.0"
+
+DEFAULTS = {
+    "app_name": "MailerPro",
+    "queue_batch_size": 25,
+    "queue_max_attempts": 5,
+    "queue_lock_timeout_seconds": 300,
+    "queue_send_delay_ms": 250,
+    "queue_max_backoff_minutes": 30,
+    "csv_max_size_bytes": 5 * 1024 * 1024,
+    "csv_max_rows": 20000,
+    "allow_registration": False,  # web default: closed after first (admin) account
+    "attachment_max_file_bytes": 4 * 1024 * 1024,
+    "attachment_max_total_bytes": 7 * 1024 * 1024,
+}
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
+DB_PATH = os.path.join(BASE_DIR, "email_blaster.db")
+ATTACHMENTS_DIR = os.path.join(BASE_DIR, "storage", "attachments")
+
+
+def load_settings() -> dict:
+    cfg = dict(DEFAULTS)
+    try:
+        if os.path.exists(SETTINGS_PATH):
+            with open(SETTINGS_PATH, encoding="utf-8") as f:
+                cfg.update(json.load(f))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_settings(cfg: dict) -> None:
+    with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)

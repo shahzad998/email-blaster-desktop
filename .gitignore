@@ -1,0 +1,9 @@
+# Local data — never commit
+email_blaster.db
+email_blaster.db-*
+.smtp_key
+settings.json
+__pycache__/
+*.pyc
+storage/attachments/*
+!storage/attachments/.gitkeep
