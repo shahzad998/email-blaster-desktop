@@ -56,6 +56,13 @@ def style_for(root, pal: dict):
     st.configure("Accent.TButton", background=pal["accent"],
                  foreground=pal["accent_fg"], borderwidth=0, relief="flat",
                  font=("Segoe UI", 10, "bold"), padding=(10, 5))
+    st.configure("Auth.TEntry", fieldbackground="#f2f5f8", foreground=pal["text"],
+                 bordercolor="#e4e9ef", borderwidth=0, relief="flat",
+                 padding=(12, 9))
+    st.configure("AuthSubmit.TButton", background="#191a20", foreground="#ffffff",
+                 borderwidth=0, relief="flat", font=("Segoe UI", 10, "bold"),
+                 padding=(12, 10))
+    st.map("AuthSubmit.TButton", background=[("active", "#34363d")])
     for name, color, hover in [
             ("ActionPurple", "#6547d5", "#5035bd"),
             ("ActionBlue", "#3478c8", "#2864ad"),
