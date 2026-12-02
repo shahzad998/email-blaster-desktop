@@ -83,13 +83,16 @@ class DashboardPage(ttk.Frame):
         self.tree = make_tree(table_panel, [
             ("name", "Campaign"), ("status", "Status"),
             ("recipients", "Recipients"), ("sent", "Sent"),
-            ("created", "Created")],
+            ("failed", "Failed"), ("created", "Created")],
             {"name": 140, "status": 82, "recipients": 82, "sent": 56,
-             "created": 130})
+             "failed": 56, "created": 110})
         self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 12))
         scroll = ttk.Scrollbar(table_panel, orient="horizontal", command=self.tree.xview)
         scroll.pack(fill="x", padx=10, pady=(0, 10))
         self.tree.configure(xscrollcommand=scroll.set)
+        # Web dashboard recent list links through to the campaign.
+        self._recent_ids: list[int] = []
+        self.tree.bind("<Double-Button-1>", self._open_campaign)
 
         actions = ttk.Frame(self)
         actions.pack(fill="x", pady=(16, 0))
@@ -116,13 +119,29 @@ class DashboardPage(ttk.Frame):
         self._draw_chart()
         clear_tree(self.tree)
         rows = svc.recent_campaigns(self.app.conn, self.app.user["id"])
+        self._recent_ids = []
         if not rows:
-            self.tree.insert("", "end", values=("No campaigns yet", "", "", "", ""))
+            self.tree.insert("", "end", values=("No campaigns yet", "", "", "", "", ""))
             return
         for c in rows:
+            self._recent_ids.append(c["id"])
             self.tree.insert("", "end", values=(c["name"], c["status"],
                                                 c["total_recipients"], c["sent_count"],
+                                                c["failed_count"],
                                                 (c["created_at"] or "")[:10]))
+
+    def _open_campaign(self, _event=None):
+        """Double-click a recent campaign → open it in the workspace."""
+        sel = self.tree.selection()
+        if not sel:
+            return
+        index = self.tree.index(sel[0])
+        if 0 <= index < len(self._recent_ids):
+            self.app.show_page("campaigns")
+            page = self.app.pages.get("campaigns")
+            if page is not None:
+                page.selected_id = self._recent_ids[index]
+                page.refresh()
 
     def _draw_chart(self):
         if not hasattr(self, "chart_values"):
@@ -156,16 +175,24 @@ class CampaignsPage(ttk.Frame):
         super().__init__(parent)
         self.app = app
         self.selected_id = None
+        self.page = 1
         top = ttk.Frame(self)
         top.pack(fill="x", pady=(4, 8))
         ttk.Label(top, text="Campaigns", font=("Segoe UI", 16, "bold")).pack(side="left")
         ttk.Button(top, text="+ New Campaign", style="Accent.TButton",
                    command=self.new_campaign).pack(side="right")
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right", padx=6)
+        # Web campaigns.php History tab: 25/page with Prev/Next.
+        self.page_label = ttk.Label(top, text="Page 1")
+        self.page_label.pack(side="right", padx=6)
+        ttk.Button(top, text="Next ▶", command=self._next_page).pack(side="right", padx=2)
+        ttk.Button(top, text="◀ Prev", command=self._prev_page).pack(side="right", padx=2)
         self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("status", "Status"),
                                      ("subject", "Subject"), ("sent", "Sent"),
-                                     ("failed", "Failed"), ("total", "Recipients")],
-                              {"id": 50, "name": 220, "status": 100, "subject": 260})
+                                     ("failed", "Failed"), ("total", "Recipients"),
+                                     ("created", "Created")],
+                              {"id": 50, "name": 220, "status": 100, "subject": 260,
+                               "created": 110})
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
         # workspace / detail
         det = ttk.LabelFrame(self, text="Campaign workspace", padding=10)
@@ -211,7 +238,8 @@ class CampaignsPage(ttk.Frame):
         try:
             if getattr(self.app, "current", None) == "campaigns" and self.selected_id:
                 camp = svc.get_campaign(self.app.conn, self.app.user["id"], self.selected_id)
-                if camp and camp["status"] in ("queued", "running"):
+                # Web refreshProgress polls while queued/running/paused.
+                if camp and camp["status"] in ("queued", "running", "paused"):
                     self.refresh()
         except Exception:
             pass
@@ -221,11 +249,31 @@ class CampaignsPage(ttk.Frame):
             pass
 
     # -- helpers ------------------------------------------------------------
+    def _prev_page(self):
+        self.page = max(1, self.page - 1)
+        self.refresh()
+
+    def _next_page(self):
+        total = svc.list_campaigns_count(self.app.conn, self.app.user["id"])
+        if self.page * 25 < total:
+            self.page += 1
+            self.refresh()
+
     def refresh(self):
         clear_tree(self.tree)
-        for c in svc.list_campaigns(self.app.conn, self.app.user["id"]):
+        total = svc.list_campaigns_count(self.app.conn, self.app.user["id"])
+        total_pages = max(1, -(-total // 25))
+        self.page = min(max(1, self.page), total_pages)
+        self.page_label.config(text=f"Page {self.page} of {total_pages}  ({total} total)")
+        rows = svc.list_campaigns(self.app.conn, self.app.user["id"],
+                                  page=self.page, per_page=25)
+        if not rows:
+            self.tree.insert("", "end", values=("", "No campaigns yet — create one with + New Campaign",
+                                                "", "", "", "", "", ""))
+        for c in rows:
             self.tree.insert("", "end", values=(c["id"], c["name"], c["status"], c["subject"],
-                                                c["sent_count"], c["failed_count"], c["total_recipients"]))
+                                                c["sent_count"], c["failed_count"], c["total_recipients"],
+                                                (c["created_at"] or "")[:10]))
         if self.selected_id:
             self._show_detail()
 
@@ -251,9 +299,14 @@ class CampaignsPage(ttk.Frame):
             return
         lists = {l["id"]: l["name"] for l in svc.list_contact_lists(self.app.conn, self.app.user["id"])}
         stats = svc.campaign_stats(self.app.conn, self.app.user["id"], c["id"])
+        preview = svc.start_preview(self.app.conn, self.app.user["id"], c["id"])
+        smtp_text = (f"Preferred SMTP: {preview['smtp_label']}"
+                     if preview and preview.get("smtp_label")
+                     else f"Automatic (active SMTP pool — {preview['smtp_server_count'] if preview else 0} server(s))")
         self.detail.config(
             text=f"#{c['id']}  {c['name']}  —  {c['status'].upper()}\n"
                  f"Subject: {c['subject']}\nFrom: {c['sender_name']} <{c['sender_email']}>\n"
+                 f"SMTP: {smtp_text}\n"
                  f"List: {lists.get(c['contact_list_id'], '—')}   "
                  f"Interval: {c['send_interval_seconds']}s   Batch: {c['batch_size']}\n"
                  f"Recipients by status: {stats['recipients_by_status'] or 'none yet (created on Start)'}\n"
@@ -311,31 +364,52 @@ class CampaignsPage(ttk.Frame):
 
     def _campaign_fields(self, initial=None):
         lists = svc.list_contact_lists(self.app.conn, self.app.user["id"])
-        list_names = ["(none)"] + [f"{l['id']}: {l['name']}" for l in lists]
+        # Web list select shows "Name (member_count)".
+        list_names = ["(none)"] + [
+            f"{l['id']}: {l['name']} ({l.get('member_count') or 0} contacts)"
+            for l in lists]
         templates = svc.list_templates(self.app.conn, self.app.user["id"])
         tpl_names = ["(none)"] + [f"{t['id']}: {t['name']}" for t in templates]
-        # Web: Preferred SMTP Server dropdown (active servers only);
-        # "(pool default)" lets the rotating pool choose.
+        # Web: Preferred SMTP Server dropdown (active servers only).
+        # The first option is Automatic — the whole active pool is used
+        # (round-robin, web pacing); picking a server only tries it
+        # first, the pool is still the fallback. Nothing here is required.
+        auto_label = "Automatic — use all active servers (pool)"
         servers = [s for s in svc.list_smtp_servers(self.app.conn, self.app.user)
                    if s["status"] == "active"]
-        server_names = ["(pool default)"] + [f"{s['id']}: {s['label']} ({s['host']})" for s in servers]
+        server_names = [auto_label] + [
+            f"{s['id']}: {s['label']} — {s['from_email']}" for s in servers]
         initial = dict(initial or {})
+        is_new = not initial.get("id")
+        if is_new:
+            # Web blankTab() defaults.
+            initial.setdefault("name", "Untitled Campaign")
+            initial.setdefault("html_body",
+                               "<h1>Hello!</h1><p>Write your email content here.</p>")
         if initial.get("contact_list_id"):
             initial["list"] = f"{initial['contact_list_id']}: " + next(
-                (l["name"] for l in lists if l["id"] == initial["contact_list_id"]), "")
+                (f"{l['name']} ({l.get('member_count') or 0} contacts)"
+                 for l in lists if l["id"] == initial["contact_list_id"]), "")
         else:
             initial["list"] = "(none)"
         initial["template"] = "(none)"
-        initial["smtp_server"] = (f"{initial['smtp_server_id']}: " + next(
-            (f"{s['label']} ({s['host']})" for s in servers if s["id"] == initial["smtp_server_id"]), "")
-            if initial.get("smtp_server_id") else "(pool default)")
+        if initial.get("smtp_server_id"):
+            match = next((s for s in servers
+                          if s["id"] == initial["smtp_server_id"]), None)
+            # A stored preference for a server that is no longer active
+            # falls back to Automatic instead of a dangling label.
+            initial["smtp_server"] = (
+                f"{match['id']}: {match['label']} — {match['from_email']}"
+                if match else auto_label)
+        else:
+            initial["smtp_server"] = auto_label
         dlg = FormDialog(self, "Campaign", [
             ("name", "Name", "text", None),
-            ("subject", "Subject (supports {{first_name}} {{last_name}} {{email}})", "text", None),
+            ("subject", "Subject (supports {{first_name}} {{last_name}} {{email}} {{variable1}}–{{variable10}})", "text", None),
             ("sender_name", "Sender name", "text", None),
-            ("sender_email", "Sender email", "text", None),
+            ("sender_email", "Sender email (actual From is the SMTP server's identity; a different sender email becomes Reply-To — blank means no Reply-To)", "text", None),
             ("list", "Recipient list", "combo", list_names),
-            ("smtp_server", "Preferred SMTP server", "combo", server_names),
+            ("smtp_server", "SMTP server (optional — Automatic: all active servers)", "combo", server_names),
             ("template", "Load from template (optional)", "combo", tpl_names),
             ("send_interval_seconds", "Send interval (seconds, min 30 — web default 30)", "text", None),
             ("batch_size", "Batch size (per SMTP, 1–200 — web default 1)", "text", None),
@@ -352,8 +426,12 @@ class CampaignsPage(ttk.Frame):
                 "batch_size": r["batch_size"] or "1"}
         if r["list"] != "(none)":
             data["contact_list_id"] = int(r["list"].split(":", 1)[0])
-        if r.get("smtp_server") and r["smtp_server"] != "(pool default)":
+        # Automatic = store NO preferred server (NULL); Start/Resume/
+        # Retry/test-send then auto-use every active server in the pool.
+        if r.get("smtp_server") and r["smtp_server"] != auto_label:
             data["smtp_server_id"] = int(r["smtp_server"].split(":", 1)[0])
+        else:
+            data["smtp_server_id"] = None
         if r["template"] != "(none)":
             tid = int(r["template"].split(":", 1)[0])
             t = next((x for x in templates if x["id"] == tid), None)
@@ -593,12 +671,15 @@ class CampaignsPage(ttk.Frame):
                 tree.insert("", "end", values=(
                     label, r["email_snapshot"],
                     "In progress" if r["job_status"] == "processing" else "Pending",
-                    "Custom content" if (r.get("subject_override") or r.get("html_body_override")) else "Campaign content",
+                    "Custom content" if (r.get("has_subject_override") or r.get("has_html_body_override")
+                                         or r.get("has_plain_text_body_override")) else "Campaign content",
                     (r["error_message"] or "")[:120]))
             nav_label.config(
                 text=f"{queue['total']} pending  ·  Page {page['n']} of {total_pages}  ·  "
                      "Pause the campaign to edit one email.")
         reload(1)
+        # Double-click a row opens the same override editor as the button.
+        tree.bind("<Double-Button-1>", lambda _e: edit_recipient())
 
         def edit_recipient():
             """Web: per-recipient override editor — only on a PAUSED
@@ -619,13 +700,20 @@ class CampaignsPage(ttk.Frame):
             if recip["job_status"] != "pending":
                 error(win, "This email is no longer pending. Refresh the queue and try again.")
                 return
+            # Web recipientForEdit: the editor is prefilled with the
+            # override if one exists, else the campaign's own content.
+            editable, err = svc.recipient_for_edit(
+                self.app.conn, self.app.user["id"], c["id"], recip["id"])
+            if editable is None:
+                error(win, err or "This email can no longer be edited.")
+                return
             dlg = FormDialog(win, f"Custom email — {recip['email_snapshot']}", [
                 ("subject_override", "Custom subject (leave blank to use the campaign subject)", "text", None),
                 ("html_body_override", "Custom HTML body (leave blank to use the campaign body)", "multiline", None),
                 ("plain_text_body_override", "Custom plain-text body (leave blank to use the campaign body)", "multiline", None)],
-                {"subject_override": recip.get("subject_override") or "",
-                 "html_body_override": recip.get("html_body_override") or "",
-                 "plain_text_body_override": recip.get("plain_text_body_override") or ""},
+                {"subject_override": editable["subject"] or "",
+                 "html_body_override": editable["html_body"] or "",
+                 "plain_text_body_override": editable["plain_text_body"] or ""},
                 self.app.pal)
             if not dlg.result:
                 return
@@ -650,12 +738,24 @@ class CampaignsPage(ttk.Frame):
             return
         win = tk.Toplevel(self)
         win.title(f"Attachments — {c['name']}")
-        tree = make_tree(win, [("id", "ID"), ("file", "File"), ("size", "Size (bytes)"), ("mime", "Type")],
+        tree = make_tree(win, [("id", "ID"), ("file", "File"), ("size", "Size"), ("mime", "Type")],
                          {"file": 300})
+        # Web: 4 MB per file, 7 MB total; sizes shown in KB.
+        total_label = ttk.Label(win, text="")
+        total_label.pack(fill="x", padx=8, pady=(4, 0))
         def reload():
             clear_tree(tree)
-            for a in svc.list_attachments(self.app.conn, self.app.user["id"], c["id"]):
-                tree.insert("", "end", values=(a["id"], a["original_filename"], a["size_bytes"], a["mime_type"]))
+            items = svc.list_attachments(self.app.conn, self.app.user["id"], c["id"])
+            total = sum(a["size_bytes"] or 0 for a in items)
+            for a in items:
+                kb = (a["size_bytes"] or 0) / 1024
+                tree.insert("", "end", values=(a["id"], a["original_filename"],
+                                               f"{kb:.1f} KB", a["mime_type"]))
+            if not items:
+                tree.insert("", "end", values=("", "No attachments yet — add a file (max 4 MB each).", "", ""))
+            total_label.config(
+                text=f"Total: {total / 1024:.1f} KB of 7 MB  ·  {len(items)} file(s)  ·  "
+                     "Max 4 MB per file (PDF, Word, Excel, CSV, TXT, images, ZIP)")
         reload()
         btns = ttk.Frame(win)
         btns.pack(fill="x", pady=6)

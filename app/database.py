@@ -254,7 +254,11 @@ def init_db(conn: sqlite3.Connection) -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_lists_user_name"
             " ON contact_lists(user_id, name)",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_templates_user_name"
-            " ON email_templates(user_id, name)"):
+            " ON email_templates(user_id, name)",
+            # Web uq_campaign_contact — one snapshot row per contact per
+            # campaign (start is draft-only, so this is defence in depth).
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_campaign_recipient_unique"
+            " ON campaign_recipients(campaign_id, contact_id)"):
         try:
             conn.execute(sql)
         except Exception:

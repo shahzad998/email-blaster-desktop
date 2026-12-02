@@ -22,12 +22,85 @@ from datetime import datetime, timedelta, timezone
 
 from .config import load_settings
 from .personalization import render, variables_for_contact
-from .services import attachment_file_path, refresh_campaign_counts
+from .services import (_active_server_ids, _reschedule_pending,
+                       attachment_file_path, refresh_campaign_counts)
 from .smtp_sender import SmtpPool
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def reserve_pacing(conn, campaign_id, server_id, interval_seconds,
+                   batch_size, now=None):
+    """Web CampaignSmtpPacingRepository::reserve — atomically allocate a
+    per-(campaign, server) send slot: up to batch_size sends in the
+    current slot, then the slot advances by interval_seconds. A stale
+    (past) slot is discarded so an idle campaign resumes with one
+    immediate send instead of catching up in a burst. Returns
+    (send_now, available_at_str). Pure logic on the pacing table, so it
+    is unit-testable with a fixed `now`."""
+    interval = max(30, min(int(interval_seconds or 30), 86400))
+    batch = max(1, min(int(batch_size or 1), 200))
+    now_dt = now or datetime.now(timezone.utc)
+    now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    # Exactly ONE pacing row per (campaign, server): the web table has no
+    # key at all and its reserve SELECTs the latest slot, but the desktop
+    # table's PK is (campaign, server, slot_at), so a stray row from an
+    # earlier second would make a later UPDATE collide — drop extras.
+    rows = conn.execute(
+        "SELECT slot_at, reserved_count FROM campaign_smtp_pacing"
+        " WHERE campaign_id=? AND smtp_server_id=? ORDER BY slot_at DESC",
+        (campaign_id, server_id)).fetchall()
+    if rows:
+        if len(rows) > 1:
+            conn.execute(
+                "DELETE FROM campaign_smtp_pacing WHERE campaign_id=?"
+                " AND smtp_server_id=? AND slot_at != ?",
+                (campaign_id, server_id, rows[0][0]))
+        slot_at_s, reserved = rows[0][0], int(rows[0][1])
+    else:
+        conn.execute(
+            "INSERT INTO campaign_smtp_pacing"
+            " (campaign_id, smtp_server_id, slot_at, reserved_count)"
+            " VALUES (?,?,?,0)", (campaign_id, server_id, now_s))
+        slot_at_s, reserved = now_s, 0
+    slot_dt = datetime.strptime(slot_at_s, "%Y-%m-%d %H:%M:%S").replace(
+        tzinfo=timezone.utc)
+    if slot_dt < now_dt:
+        slot_dt, reserved = now_dt, 0
+    if slot_dt > now_dt:
+        if reserved < batch:
+            reserved += 1
+            conn.execute(
+                "UPDATE campaign_smtp_pacing SET slot_at=?, reserved_count=?"
+                " WHERE campaign_id=? AND smtp_server_id=?",
+                (slot_dt.strftime("%Y-%m-%d %H:%M:%S"), reserved,
+                 campaign_id, server_id))
+            conn.commit()
+            return False, slot_dt.strftime("%Y-%m-%d %H:%M:%S")
+        slot_dt = slot_dt + timedelta(seconds=interval)
+        conn.execute(
+            "UPDATE campaign_smtp_pacing SET slot_at=?, reserved_count=1"
+            " WHERE campaign_id=? AND smtp_server_id=?",
+            (slot_dt.strftime("%Y-%m-%d %H:%M:%S"), campaign_id, server_id))
+        conn.commit()
+        return False, slot_dt.strftime("%Y-%m-%d %H:%M:%S")
+    if reserved < batch:
+        conn.execute(
+            "UPDATE campaign_smtp_pacing SET slot_at=?, reserved_count=?"
+            " WHERE campaign_id=? AND smtp_server_id=?",
+            (slot_dt.strftime("%Y-%m-%d %H:%M:%S"), reserved + 1,
+             campaign_id, server_id))
+        conn.commit()
+        return True, now_s
+    slot_dt = max(slot_dt, now_dt) + timedelta(seconds=interval)
+    conn.execute(
+        "UPDATE campaign_smtp_pacing SET slot_at=?, reserved_count=1"
+        " WHERE campaign_id=? AND smtp_server_id=?",
+        (slot_dt.strftime("%Y-%m-%d %H:%M:%S"), campaign_id, server_id))
+    conn.commit()
+    return False, slot_dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 class QueueWorker(threading.Thread):
@@ -73,6 +146,9 @@ class QueueWorker(threading.Thread):
             conn.close()
 
     def run(self):
+        # _worker_id must be THIS thread's ident (web: worker id per
+        # process) — __init__ runs on the main thread, so reassign here.
+        self._worker_id = f"desktop-{threading.get_ident()}"
         while not self.stop_event.is_set():
             try:
                 result = self.run_once()
@@ -111,6 +187,8 @@ class QueueWorker(threading.Thread):
             return {"processed": 0, "sent": 0, "failed": 0,
                     "note": "No active SMTP server configured."}
         batch = max(1, min(int(camp.get("batch_size") or 1), 200)) * max(1, server_count)
+        start_server_ids = _active_server_ids(conn, camp["user_id"],
+                                              camp.get("smtp_server_id"))
         # Web EmailJobRepository claim: ONE atomic UPDATE that marks the
         # due jobs 'processing' (no SELECT-then-UPDATE race between two
         # workers), then SELECT the claimed rows.
@@ -157,16 +235,46 @@ class QueueWorker(threading.Thread):
                 failed += 1
                 continue
             recip = dict(recip)
+            # Web SmtpServerPool pacing: reserve a per-server slot before
+            # each send. A job already holding a reserved slot
+            # (pacing_reserved=1, now due) sends without re-reserving.
+            # If the slot is full, the job is deferred to the slot time
+            # (pending + pacing_reserved=1) — never counted sent/failed.
+            if not int(job.get("pacing_reserved") or 0):
+                pace_server = (job.get("smtp_server_id")
+                               or camp.get("smtp_server_id")
+                               or (start_server_ids[0] if start_server_ids else None))
+                if pace_server:
+                    send_now, slot_at = reserve_pacing(
+                        conn, campaign_id, pace_server,
+                        camp.get("send_interval_seconds"),
+                        camp.get("batch_size"))
+                    if not send_now:
+                        conn.execute(
+                            "UPDATE email_jobs SET status='pending',"
+                            " pacing_reserved=1, available_at=?,"
+                            " locked_by=NULL, locked_at=NULL WHERE id=?",
+                            (slot_at, job["id"]))
+                        conn.commit()
+                        continue
             variables = variables_for_contact({
                 "first_name": (recip["name_snapshot"] or "").split(" ")[0],
                 "last_name": " ".join((recip["name_snapshot"] or "").split(" ")[1:]),
                 "email": recip["email_snapshot"],
                 "custom_data_snapshot": recip.get("custom_data_snapshot"),
             })
-            subject = render(recip.get("subject_override") or camp["subject"], variables)
-            html = render(recip.get("html_body_override") or camp["html_body"], variables)
-            plain = render(recip.get("plain_text_body_override")
-                           or camp.get("plain_text_body"), variables)
+            # Web uses ?? / explicit null checks for overrides: an empty
+            # plain-text override suppresses the campaign body; desktop
+            # used `or`, which re-applied it.
+            subject = render(recip["subject_override"]
+                             if recip.get("subject_override") is not None
+                             else camp["subject"], variables)
+            html = render(recip["html_body_override"]
+                          if recip.get("html_body_override") is not None
+                          else camp["html_body"], variables)
+            plain = render(recip["plain_text_body_override"]
+                           if recip.get("plain_text_body_override") is not None
+                           else camp.get("plain_text_body"), variables)
             # The job's assigned SMTP server (round-robin at start time) is
             # tried first for this send, like the web pool's preferred server.
             job_pool = self.smtp_factory(
@@ -175,21 +283,26 @@ class QueueWorker(threading.Thread):
             ok, server_id, error = job_pool.send_email(
                 camp.get("sender_name") or "", camp.get("sender_email") or "",
                 recip["email_snapshot"], subject, html, plain, attachments)
-            attempts = int(job["attempts"]) + 1
             if ok:
+                # Web markSubmitted leaves attempts untouched (only the
+                # failure path increments it) and stores the provider
+                # Message-ID (PHPMailer getLastMessageID).
                 conn.execute(
-                    "UPDATE email_jobs SET status='submitted', attempts=?,"
-                    " completed_at=?, smtp_server_id=? WHERE id=?",
-                    (attempts, _now(), server_id, job["id"]))
+                    "UPDATE email_jobs SET status='submitted',"
+                    " pacing_reserved=0, completed_at=?, smtp_server_id=?"
+                    " WHERE id=?",
+                    (_now(), server_id, job["id"]))
                 # Web recipient status after success is 'submitted' (not
                 # 'sent'); CampaignRepository::incrementSubmitted also bumps
                 # both submitted_count and sent_count (see refresh counts).
                 conn.execute(
                     "UPDATE campaign_recipients SET status='submitted', sent_at=?,"
                     " smtp_server_id=?, provider_message_id=? WHERE id=?",
-                    (_now(), server_id, None, recip["id"]))
+                    (_now(), server_id,
+                     getattr(job_pool, "last_message_id", None), recip["id"]))
                 sent += 1
             else:
+                attempts = int(job["attempts"]) + 1
                 # Web QueueService permanent-failure rule: message-rejected
                 # = the pool's lastUsedServerId is not null (the server
                 # accepted the connection, so the message/recipient is at
@@ -199,7 +312,8 @@ class QueueWorker(threading.Thread):
                 if message_rejected or attempts >= max_attempts:
                     conn.execute(
                         "UPDATE email_jobs SET status='failed', attempts=?,"
-                        " completed_at=?, last_error=? WHERE id=?",
+                        " pacing_reserved=0, completed_at=?, last_error=?"
+                        " WHERE id=?",
                         (attempts, _now(), error[:2000], job["id"]))
                     conn.execute(
                         "UPDATE campaign_recipients SET status='failed',"
@@ -211,12 +325,24 @@ class QueueWorker(threading.Thread):
                                  + timedelta(minutes=backoff)).strftime("%Y-%m-%d %H:%M:%S")
                     conn.execute(
                         "UPDATE email_jobs SET status='pending', attempts=?,"
-                        " available_at=?, last_error=? WHERE id=?",
+                        " pacing_reserved=0, available_at=?, last_error=?"
+                        " WHERE id=?",
                         (attempts, available, error[:2000], job["id"]))
             conn.commit()
             refresh_campaign_counts(conn, campaign_id)
             if delay:
                 time.sleep(delay)
+        # Web QueueService: if this batch quarantined a server, redistribute
+        # the remaining pending jobs across the smaller pool.
+        try:
+            remaining = _active_server_ids(conn, camp["user_id"],
+                                           camp.get("smtp_server_id"))
+            if set(start_server_ids) - set(remaining):
+                _reschedule_pending(conn, campaign_id, camp["user_id"],
+                                    camp.get("send_interval_seconds"),
+                                    camp.get("batch_size"), remaining)
+        except Exception:
+            pass
         return {"processed": len(jobs), "sent": sent, "failed": failed}
 
     def _release_processing(self, conn, campaign_id, to_status):

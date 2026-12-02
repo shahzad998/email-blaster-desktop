@@ -20,24 +20,35 @@ from __future__ import annotations
 import smtplib
 import socket
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, make_msgid
 
 from .security import decrypt_secret, encrypt_secret
 
 SERVER_LEVEL_MARKERS = (
-    "connection", "timed out", "timeout", "refused", "unreachable",
+    # Web SmtpServerPool::isServerLevelError needles (adapted: smtplib
+    # raises plain text, PHPMailer surfaces an SMTP code — the code
+    # regex below is the desktop equivalent of that code parameter).
+    # NOTE: a bare "550" is NOT a recipient failure here — web treats it
+    # as server-level (e.g. Gmail daily-limit 550 rotates + quarantines).
+    "smtp connect() failed", "smtp -> error", "could not authenticate",
     "authentication failed", "535", "530", "421", "451", "454",
-    "temporary failure", "try again", "service not available",
-    "ssl", "eof", "broken pipe", "reset by peer", "name or service",
-    "rate limit", "too many connections", "greylisted",
+    "connection", "timed out", "timeout", "refused", "unreachable",
+    "failed to connect", "could not instantiate mail function",
+    "starttls", "certificate", "ssl", "ssl operation failed",
+    "network is unreachable", "name or service not known",
+    "eof", "broken pipe", "reset by peer",
+    "data not accepted", "message blocked", "temporarily rejected",
+    "rate limit", "quota exceeded", "too many messages", "sending limit",
+    "relay access denied", "temporary failure", "try again",
+    "service not available", "too many connections", "greylisted",
 )
-# Recipient-failure needles OVERRIDE any 4xx/5xx code: the message (or
-# its recipient) is at fault, never the server (SmtpServerPool).
+# Web recipient-failure needles — checked FIRST, they win over any
+# 4xx/5xx code (SmtpServerPool::isServerLevelError).
 RECIPIENT_FAILURE_MARKERS = (
-    "mailbox unavailable", "mailbox not found", "user unknown",
-    "no such user", "recipient rejected", "invalid recipient",
-    "relay denied", "relaying denied", "5.1.1", "5.1.2", "5.7.1",
-    "550", "551", "552", "553", "554",
+    "invalid address", "address not found", "recipient address rejected",
+    "unknown recipient", "recipient not found", "bad recipient",
+    "user unknown", "no such user", "mailbox unavailable",
+    "mailbox does not exist", "5.1.1",
 )
 QUARANTINE_AFTER = 3
 
@@ -64,6 +75,9 @@ class SmtpPool:
         self.preferred_server_id = preferred_server_id
         self.smtp_class = smtp_class  # injectable for tests (mock)
         self.last_used_server_id: int | None = None
+        # Message-ID of the last successfully sent message (web:
+        # PHPMailer getLastMessageID, stored as provider_message_id).
+        self.last_message_id: str | None = None
         self._index = 0
 
     # -- pool membership (mirrors ProviderSettingsService::activeServerIds) --
@@ -100,11 +114,11 @@ class SmtpPool:
     def _send_via(self, server: dict, msg: EmailMessage) -> None:
         host, port, enc = server["host"], int(server["port"]), server["encryption"]
         if self.smtp_class is not None:
-            smtp = self.smtp_class(host, port, timeout=15)
+            smtp = self.smtp_class(host, port, timeout=20)
         elif enc == "ssl":
-            smtp = smtplib.SMTP_SSL(host, port, timeout=15)
+            smtp = smtplib.SMTP_SSL(host, port, timeout=20)
         else:
-            smtp = smtplib.SMTP(host, port, timeout=15)
+            smtp = smtplib.SMTP(host, port, timeout=20)
         try:
             smtp.ehlo()
             if enc == "tls":
@@ -123,11 +137,18 @@ class SmtpPool:
     def _build_message(self, server, from_name, from_email, to_email,
                        subject, html_body, plain_body, attachments, reply_to=None):
         """Web SmtpProvider::sendEmail: From is the SENDING SERVER's own
-        identity (SMTP accounts reject a mismatched From); the campaign
-        sender becomes Reply-To when set and different. Built per
-        server, since each server has its own From identity."""
+        identity (SMTP accounts reject a mismatched From); the display
+        name is the campaign's sender_name when set, else the server's
+        from_name. The campaign sender becomes Reply-To when set and
+        different. Built per server, since each server has its own From
+        identity. A Message-ID is generated here (web: PHPMailer
+        getLastMessageID) so it can be stored as provider_message_id."""
         msg = EmailMessage()
-        msg["From"] = formataddr((server.get("from_name") or "", server["from_email"]))
+        msg["From"] = formataddr((from_name or server.get("from_name") or "",
+                                  server["from_email"]))
+        if not msg.get("Message-ID"):
+            msg["Message-ID"] = make_msgid(domain=server.get("host") or None)
+        self.last_message_id = msg["Message-ID"]
         reply_name, reply_email = reply_to or (from_name, from_email)
         if reply_email and reply_email.lower() != (server["from_email"] or "").lower():
             msg["Reply-To"] = formataddr((reply_name or "", reply_email))
@@ -189,11 +210,11 @@ class SmtpPool:
         try:
             host, port, enc = server["host"], int(server["port"]), server["encryption"]
             if self.smtp_class is not None:
-                smtp = self.smtp_class(host, port, timeout=15)
+                smtp = self.smtp_class(host, port, timeout=20)
             elif enc == "ssl":
-                smtp = smtplib.SMTP_SSL(host, port, timeout=15)
+                smtp = smtplib.SMTP_SSL(host, port, timeout=20)
             else:
-                smtp = smtplib.SMTP(host, port, timeout=15)
+                smtp = smtplib.SMTP(host, port, timeout=20)
             try:
                 smtp.ehlo()
                 if enc == "tls":
@@ -243,12 +264,11 @@ class SmtpPool:
     def _record_delivery_failure(self, server, error):
         """Web recordConnectionSuccess on a message-level failure: the
         server connected fine, so consecutive failures reset (no
-        quarantine risk); delivery_failures still counts the failed
-        delivery."""
+        quarantine risk). Web never increments delivery_failures — no
+        PHP code touches that column — so neither does this."""
         self.conn.execute(
             "UPDATE smtp_servers SET consecutive_failures=0,"
-            " delivery_failures=delivery_failures+1, last_error=?,"
-            " last_used_at=CURRENT_TIMESTAMP WHERE id=?",
+            " last_error=?, last_used_at=CURRENT_TIMESTAMP WHERE id=?",
             (error[:2000], server["id"]))
         self.conn.commit()
 

@@ -68,14 +68,15 @@ def dashboard_summary(conn, user_id: int) -> dict:
         (user_id,)).fetchone()
     total = c[4] or 0
     submitted = c[5] or 0
+    delivered = c[8] or 0
     return {
         "total": c[0] or 0, "running": c[1] or 0, "completed": c[2] or 0,
         "draft": c[3] or 0, "total_recipients": total,
         "submitted": submitted, "failed": c[6] or 0, "bounced": c[7] or 0,
-        "delivered": c[8] or 0,
-        # Web CampaignRepository::summaryForUser computes delivery_rate too
-        # (it just isn't displayed as a card).
-        "delivery_rate": round(100.0 * (c[8] or 0) / total, 1) if total else 0.0,
+        "delivered": delivered,
+        # Web CampaignRepository::summaryForUser: delivery_rate =
+        # delivered / submitted, null when submitted == 0.
+        "delivery_rate": round(100.0 * delivered / submitted, 1) if submitted else None,
     }
 
 
@@ -592,13 +593,13 @@ def _validate_delivery_settings(conn, user_id, data: dict) -> str | None:
         interval = int(data.get("send_interval_seconds") or 30)
         batch = int(data.get("batch_size") or 1)
     except (TypeError, ValueError):
-        return "Choose an active SMTP server and valid sending pace."
+        return "Send interval must be 30–86400 seconds and batch size 1–200."
     if not (30 <= interval <= 86400) or not (1 <= batch <= 200):
-        return "Choose an active SMTP server and valid sending pace."
+        return "Send interval must be 30–86400 seconds and batch size 1–200."
     smtp_id = data.get("smtp_server_id")
     if smtp_id:
         if int(smtp_id) not in _active_server_ids(conn, user_id, int(smtp_id)):
-            return "Choose an active SMTP server and valid sending pace."
+            return "The selected SMTP server is not active in your pool."
     return None
 
 
@@ -623,9 +624,21 @@ def validate_campaign(data: dict) -> str | None:
     return None
 
 
-def list_campaigns(conn, user_id):
-    return _rows(conn, "SELECT * FROM campaigns WHERE user_id=?"
-                       " ORDER BY updated_at DESC, id DESC", (user_id,))
+def list_campaigns(conn, user_id, page=None, per_page=25):
+    """Web list.php: paginated, page/per_page (default 25). page=None
+    returns all rows (backwards-compatible for existing callers)."""
+    sql = ("SELECT * FROM campaigns WHERE user_id=?"
+           " ORDER BY updated_at DESC, id DESC")
+    if page is None:
+        return _rows(conn, sql, (user_id,))
+    page = max(1, int(page))
+    return _rows(conn, sql + " LIMIT ? OFFSET ?",
+                 (user_id, per_page, (page - 1) * per_page))
+
+
+def list_campaigns_count(conn, user_id):
+    return conn.execute("SELECT COUNT(*) FROM campaigns WHERE user_id=?",
+                        (user_id,)).fetchone()[0]
 
 
 def get_campaign(conn, user_id, campaign_id):
@@ -663,14 +676,16 @@ def update_campaign(conn, user_id, campaign_id, data: dict):
     camp = get_campaign(conn, user_id, campaign_id)
     if not camp:
         return False, "Campaign not found."
-    if camp["status"] not in ("draft", "paused"):
-        return False, "Only draft or paused campaigns can be edited."
+    # Web CampaignService::update validates delivery settings BEFORE the
+    # draft/paused check, so a bad interval/batch is reported first.
     err = validate_campaign(data)
     if err:
         return False, err
     err = _validate_delivery_settings(conn, user_id, data)
     if err:
         return False, err
+    if camp["status"] not in ("draft", "paused"):
+        return False, "Only draft or paused campaigns can be edited."
     # Web CampaignService::update — while paused, the recipient list is
     # locked: snapshots already exist, changing the list would only change
     # the label and never replace the recipients.
@@ -700,18 +715,21 @@ def delete_campaign(conn, user_id, campaign_id):
         return False, "Campaign not found."
     if camp["status"] not in ("draft", "paused", "completed", "cancelled", "failed"):
         return False, "Only draft, paused or ended campaigns can be deleted."
-    # Web: also refused while an email is currently sending.
-    in_flight = conn.execute(
-        "SELECT COUNT(*) FROM email_jobs WHERE campaign_id=? AND status='processing'",
-        (campaign_id,)).fetchone()[0]
-    if in_flight:
+    # Web: one atomic DELETE ... AND NOT EXISTS (processing job) — a
+    # worker cannot claim a job between the check and the delete.
+    cur = conn.execute(
+        "DELETE FROM campaigns WHERE id=? AND user_id=? AND status IN"
+        " ('draft','paused','completed','cancelled','failed') AND NOT EXISTS"
+        " (SELECT 1 FROM email_jobs WHERE campaign_id=? AND status='processing')",
+        (campaign_id, user_id, campaign_id))
+    if cur.rowcount == 0:
+        conn.rollback()
         return False, ("Campaign not found, still active, or currently sending"
                        " an email. Pause/stop it and try again after the"
                        " in-flight send finishes.")
     conn.execute("DELETE FROM attachments WHERE campaign_id=?", (campaign_id,))
     conn.execute("DELETE FROM email_jobs WHERE campaign_id=?", (campaign_id,))
     conn.execute("DELETE FROM campaign_recipients WHERE campaign_id=?", (campaign_id,))
-    conn.execute("DELETE FROM campaigns WHERE id=?", (campaign_id,))
     conn.commit()
     return True, "Campaign deleted."
 
@@ -719,9 +737,13 @@ def delete_campaign(conn, user_id, campaign_id):
 def delete_many_campaigns(conn, user_id, ids):
     """Web: POST /api/campaigns/delete.php with ids[] — max 1000,
     deletes what it can, skips active/in-flight campaigns."""
-    ids = list(ids or [])[:1000]
+    seen, unique = set(), []
+    for cid in (ids or []):
+        if cid not in seen:
+            seen.add(cid)
+            unique.append(cid)
     deleted, skipped = 0, 0
-    for cid in ids:
+    for cid in unique[:1000]:
         ok, _msg = delete_campaign(conn, user_id, cid)
         if ok:
             deleted += 1
@@ -742,14 +764,41 @@ def campaign_recipients(conn, user_id, campaign_id, search=""):
     return _rows(conn, sql, params)
 
 
+def recipient_for_edit(conn, user_id, campaign_id, recipient_id):
+    """Web CampaignRecipientOverrideService::recipientForEdit — the edit
+    view: paused-only, pending recipient with a pending job (a
+    'processing' job gets its own message), returning the recipient plus
+    the editor values (override if set, else the campaign content)."""
+    camp = get_campaign(conn, user_id, campaign_id)
+    if not camp:
+        return None, "Campaign not found."
+    if camp["status"] != "paused":
+        return None, "Pause the campaign before editing an individual email."
+    recip = _row(conn,
+                 "SELECT * FROM campaign_recipients WHERE id=? AND campaign_id=?",
+                 (recipient_id, campaign_id))
+    if not recip or recip["status"] != "pending":
+        return None, "This email is no longer pending. Refresh the queue and try again."
+    job = _row(conn,
+               "SELECT * FROM email_jobs WHERE campaign_recipient_id=?",
+               (recipient_id,))
+    if job and job["status"] == "processing":
+        return None, ("This email is currently in progress. Wait for it to"
+                      " return to the pending queue.")
+    return {"recipient": recip, "job": job,
+            "subject": recip.get("subject_override") if recip.get("subject_override") is not None else camp["subject"],
+            "html_body": recip.get("html_body_override") if recip.get("html_body_override") is not None else camp["html_body"],
+            "plain_text_body": recip.get("plain_text_body_override") if recip.get("plain_text_body_override") is not None else camp.get("plain_text_body")}, None
+
+
 def update_recipient_override(conn, user_id, campaign_id, recipient_id,
                               subject_override=None, html_body_override=None,
                               plain_text_body_override=None):
     """Web: POST /api/campaigns/recipient-update.php
     (CampaignRecipientOverrideService::update). Only a PAUSED campaign,
-    only a still-pending recipient; an enabled override must not be
-    empty (subject <=255, bodies <=500000 chars); clearing an override
-    (None) falls back to the campaign content."""
+    only a still-pending recipient whose job is not in flight; an enabled
+    override must not be empty (subject <=255, bodies <=500000 chars);
+    clearing an override (None) falls back to the campaign content."""
     camp = get_campaign(conn, user_id, campaign_id)
     if not camp:
         return False, "Campaign not found."
@@ -760,6 +809,12 @@ def update_recipient_override(conn, user_id, campaign_id, recipient_id,
                  (recipient_id, campaign_id))
     if not recip or recip["status"] != "pending":
         return False, "This email is no longer pending. Refresh the queue and try again."
+    job = _row(conn,
+               "SELECT * FROM email_jobs WHERE campaign_recipient_id=?",
+               (recipient_id,))
+    if job and job["status"] == "processing":
+        return False, ("This email is currently in progress. Wait for it to"
+                       " return to the pending queue.")
     if subject_override is not None and (not subject_override.strip()
                                          or len(subject_override) > 255):
         return False, "A custom subject is required and must be 255 characters or fewer."
@@ -787,8 +842,20 @@ def campaign_stats(conn, user_id, campaign_id):
     counts = {r[0]: r[1] for r in conn.execute(
         "SELECT status, COUNT(*) FROM campaign_recipients"
         " WHERE campaign_id=? GROUP BY status", (campaign_id,))}
+    job_counts = {r[0]: r[1] for r in conn.execute(
+        "SELECT status, COUNT(*) FROM email_jobs"
+        " WHERE campaign_id=? GROUP BY status", (campaign_id,))}
     return {"campaign": camp, "recipients_by_status": counts,
-            "total": sum(counts.values())}
+            "total": sum(counts.values()),
+            # Web stats endpoint shape: job counts + campaign columns.
+            "job_counts": job_counts,
+            "submitted_count": camp["submitted_count"],
+            "sent_count": camp["sent_count"],
+            "failed_count": camp["failed_count"],
+            "delivered_count": camp["delivered_count"],
+            "bounced_count": camp["bounced_count"],
+            "started_at": camp["started_at"],
+            "completed_at": camp["completed_at"]}
 
 
 def _set_status(conn, campaign_id, status, extra=""):
@@ -817,7 +884,9 @@ def start_preview(conn, user_id, campaign_id) -> dict | None:
     servers = _active_server_ids(conn, user_id, camp.get("smtp_server_id"))
     smtp_label = None
     if camp.get("smtp_server_id"):
-        row = _row(conn, "SELECT label FROM smtp_servers WHERE id=?",
+        # Only show the preferred label while that server is still
+        # active; otherwise the dialog falls back to the Automatic text.
+        row = _row(conn, "SELECT label FROM smtp_servers WHERE id=? AND status='active'",
                    (camp["smtp_server_id"],))
         smtp_label = row["label"] if row else None
     return {"campaign": camp, "list_name": lst["name"] if lst else None,
@@ -887,23 +956,28 @@ def start_campaign(conn, user_id, campaign_id, smtp_factory=None):
 
 
 def pending_queue(conn, user_id, campaign_id, page=1, search="", per_page=25):
-    """Web: CampaignRecipientOverrideService::pendingQueue — the Recipient
-    Queue panel shows only pending/processing jobs (25/page), ordered by
-    recipient, with the first pending row marked 'Next up' in the UI."""
+    """Web: CampaignRecipientOverrideService::pendingQueue — only
+    recipients with status 'pending' AND a pending/processing job,
+    email-only search, 25/page, ordered by job id, with has_*_override
+    flags for the editor."""
     if not get_campaign(conn, user_id, campaign_id):
         return {"items": [], "total": 0, "page": 1, "per_page": per_page}
     page = max(1, int(page or 1))
-    sql = ("SELECT cr.*, j.status AS job_status, j.available_at"
+    sql = ("SELECT cr.*, j.status AS job_status, j.available_at,"
+           " (cr.subject_override IS NOT NULL) AS has_subject_override,"
+           " (cr.html_body_override IS NOT NULL) AS has_html_body_override,"
+           " (cr.plain_text_body_override IS NOT NULL) AS has_plain_text_body_override"
            " FROM campaign_recipients cr JOIN email_jobs j"
            " ON j.campaign_recipient_id=cr.id"
-           " WHERE cr.campaign_id=? AND j.status IN ('pending','processing')")
+           " WHERE cr.campaign_id=? AND cr.status='pending'"
+           " AND j.status IN ('pending','processing')")
     params: list = [campaign_id]
     if search:
-        sql += " AND (cr.email_snapshot LIKE ? OR cr.name_snapshot LIKE ?)"
-        params += [f"%{search}%"] * 2
+        sql += " AND cr.email_snapshot LIKE ?"
+        params += [f"%{search}%"]
     total = conn.execute(
         f"SELECT COUNT(*) FROM ({sql})", params).fetchone()[0]
-    sql += " ORDER BY cr.id LIMIT ? OFFSET ?"
+    sql += " ORDER BY j.id LIMIT ? OFFSET ?"
     params += [per_page, (page - 1) * per_page]
     return {"items": _rows(conn, sql, params), "total": total,
             "page": page, "per_page": per_page}
@@ -936,18 +1010,20 @@ def resume_campaign(conn, user_id, campaign_id):
     _reschedule_pending(conn, campaign_id, user_id,
                         camp["send_interval_seconds"], camp["batch_size"],
                         _active_server_ids(conn, user_id, camp.get("smtp_server_id")))
-    _set_status(conn, campaign_id, "queued")
-    _audit(conn, user_id, "campaign_resumed", "campaign", campaign_id)
-    conn.commit()
     left = conn.execute(
         "SELECT COUNT(*) FROM email_jobs WHERE campaign_id=?"
         " AND status IN ('pending','processing')", (campaign_id,)).fetchone()[0]
     if left == 0:
+        # Web records ONLY campaign_resumed_completed here (not a plain
+        # campaign_resumed as well).
         _set_status(conn, campaign_id, "completed",
                     ", completed_at=CURRENT_TIMESTAMP")
         _audit(conn, user_id, "campaign_resumed_completed", "campaign", campaign_id)
         conn.commit()
         return True, "Campaign was already finished and is now marked completed."
+    _set_status(conn, campaign_id, "queued")
+    _audit(conn, user_id, "campaign_resumed", "campaign", campaign_id)
+    conn.commit()
     return True, "Campaign resumed and queued for the worker."
 
 
@@ -989,8 +1065,8 @@ def retry_failed(conn, user_id, campaign_id):
     for (rid,) in failed:
         conn.execute(
             "UPDATE email_jobs SET status='pending', attempts=0,"
-            " available_at=CURRENT_TIMESTAMP, last_error=NULL"
-            " WHERE campaign_recipient_id=? AND status='failed'", (rid,))
+            " pacing_reserved=0, available_at=CURRENT_TIMESTAMP,"
+            " last_error=NULL WHERE campaign_recipient_id=? AND status='failed'", (rid,))
         conn.execute(
             "UPDATE campaign_recipients SET status='pending', error_message=NULL"
             " WHERE id=?", (rid,))
@@ -1006,7 +1082,7 @@ def retry_failed(conn, user_id, campaign_id):
     _audit(conn, user_id, "campaign_retry_failed", "campaign", campaign_id,
            {"retried": len(failed)})
     conn.commit()
-    return True, f"{len(failed)} failed send(s) reset to pending."
+    return True, f"{len(failed)} failed send(s) queued for retry."
 
 
 def restart_campaign(conn, user_id, campaign_id):
@@ -1046,9 +1122,10 @@ def test_send(conn, user_id, campaign_id, to_email, smtp_factory=None):
     pool = (smtp_factory or SmtpPool)(conn, user_id, camp.get("smtp_server_id"))
     # Web sampleForCampaign priority: (1) a campaign-recipient snapshot
     # matching the test email, (2) a contact with that email, (3) the
-    # first eligible contact of the campaign's list. Test variables are
-    # filtered to variable1–variable10 only (web testVariables).
-    sample = {"first_name": "Test", "last_name": "User", "email": to_email}
+    # first eligible contact of the campaign's list — tier 3 ordered by
+    # custom data, then a name, then id. With no sample contact, web
+    # renders first/last name as EMPTY strings (no invented "Test User").
+    sample = {"first_name": "", "last_name": "", "email": to_email}
     contact = None
     snap = _row(conn, "SELECT * FROM campaign_recipients WHERE campaign_id=?"
                       " AND email_snapshot=?", (campaign_id, to_email.strip().lower()))
@@ -1063,11 +1140,15 @@ def test_send(conn, user_id, campaign_id, to_email, smtp_factory=None):
                        (user_id, to_email.strip().lower()))
         if contact is None and camp.get("contact_list_id"):
             eligible = eligible_for_list(conn, camp["contact_list_id"], user_id)
+            eligible.sort(key=lambda c: (
+                0 if c.get("custom_data") else 1,
+                0 if (c.get("first_name") or c.get("last_name")) else 1,
+                c["id"]))
             contact = eligible[0] if eligible else None
         if contact is not None:
             sample = variables_for_contact(contact)
     sample = {k: v for k, v in sample.items()
-              if k in ("first_name", "last_name", "email", "name")
+              if k in ("first_name", "last_name", "email")
               or re.match(r"^variable(?:10|[1-9])$", k)}
     sample["email"] = to_email
     ok, _sid, err = pool.send_email(
@@ -1083,8 +1164,12 @@ def refresh_campaign_counts(conn, campaign_id):
         " WHERE campaign_id=? GROUP BY status", (campaign_id,))}
     # Web increments BOTH submitted_count and sent_count when a message is
     # accepted (CampaignRepository::incrementSubmitted does both), and the
-    # recipient status after success is 'submitted'. Desktop keeps both
-    # 'submitted' and 'sent' recipient rows, so both aggregates count them.
+    # recipient status after success is 'submitted'. submitted_count is a
+    # cumulative accept counter — it is NEVER decremented when a
+    # recipient later moves to 'delivered' (web summaryForUser divides
+    # delivered by that same counter), so delivered rows count here too.
+    # Desktop keeps both 'submitted' and 'sent' recipient rows, so both
+    # aggregates count them.
     submitted = (counts.get("submitted", 0) + counts.get("sent", 0)
                  + counts.get("delivered", 0))
     sent = submitted

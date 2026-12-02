@@ -19,7 +19,7 @@ from app import auth, services as svc  # noqa: E402
 from app.csv_import import analyze_csv, commit_rows  # noqa: E402
 from app.database import connect, init_db, TABLES  # noqa: E402
 from app.personalization import render, variables_for_contact  # noqa: E402
-from app.queue_worker import QueueWorker  # noqa: E402
+from app.queue_worker import QueueWorker, reserve_pacing  # noqa: E402
 from app.smtp_sender import SmtpPool  # noqa: E402
 
 
@@ -519,7 +519,7 @@ class CampaignStartTest(unittest.TestCase):
                                                "from_email": "sender@example.com"})
         self.assertTrue(ok, msg)
         if not active:
-            self.conn.execute("UPDATE smtp_servers SET is_active=0 WHERE id=?", (sid,))
+            self.conn.execute("UPDATE smtp_servers SET status='disabled' WHERE id=?", (sid,))
             self.conn.commit()
         return sid
 
@@ -558,6 +558,22 @@ class CampaignStartTest(unittest.TestCase):
         preview = svc.start_preview(self.conn, self.uid, cid)
         self.assertEqual(preview["member_count"], 3)
         self.assertEqual(preview["eligible_count"], 2)
+
+    def test_start_preview_with_preferred_server_shows_its_label(self):
+        # Regression: start_preview must not crash on a campaign with a
+        # preferred server (the desktop smtp_servers table has no
+        # is_active column — active servers use status='active').
+        sid = self._smtp(label="Main SMTP")
+        lid = self._list_with_contacts(emails=("a@example.com",))
+        ok, msg, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi", "sender_name": "MailerPro",
+            "sender_email": "sender@example.com", "html_body": "<p>Hello</p>",
+            "contact_list_id": lid, "smtp_server_id": sid,
+            "batch_size": 1, "send_interval_seconds": 30})
+        self.assertTrue(ok, msg)
+        preview = svc.start_preview(self.conn, self.uid, cid)
+        self.assertEqual(preview["smtp_label"], "Main SMTP")
+        self.assertEqual(preview["smtp_server_count"], 1)
 
     def test_pacing_staggers_available_at(self):
         # 1 server x batch 1, interval 60: 3 recipients -> 3 waves, delays
@@ -1023,6 +1039,288 @@ class AuditRound2Test(unittest.TestCase):
         self.conn.commit()
         ok, msg, _ = svc.add_attachment(self.conn, self.uid, cid, pdf)
         self.assertTrue(ok, msg)
+
+
+class CampaignRound3Test(unittest.TestCase):
+    """Round 3 — auto-pick SMTP pool, per-server pacing reservation,
+    pause/resume/cancel/retry lifecycle, start blocks, test-send empty
+    fallback, delivery_rate, stats shape, delete dedupe, recipient edit,
+    pending-queue filter, list pagination (web audit fixes)."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _list_with_contacts(self, name="Launch list", emails=("a@example.com", "b@example.com")):
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, name)
+        self.assertTrue(ok)
+        for email in emails:
+            ok, _, cid = svc.create_contact(self.conn, self.uid, email, "First", "Last")
+            self.assertTrue(ok)
+            svc.add_members(self.conn, self.uid, lid, [cid])
+        return lid
+
+    def _campaign(self, lid=None, batch_size=1, interval=30, **over):
+        data = {"name": "Launch", "subject": "Hi {{first_name}}",
+                "sender_name": "MailerPro", "sender_email": "sender@example.com",
+                "html_body": "<p>Hello {{first_name}}</p>",
+                "batch_size": batch_size, "send_interval_seconds": interval}
+        if lid:
+            data["contact_list_id"] = lid
+        data.update(over)
+        ok, msg, cid = svc.create_campaign(self.conn, self.uid, data)
+        self.assertTrue(ok, msg)
+        return cid
+
+    def _smtp(self, label, from_email, active=True):
+        ok, msg, sid = svc.create_smtp_server(self.conn, self.user,
+                                              {"label": label, "host": "smtp.example.com", "port": "587",
+                                               "encryption": "tls", "username": "user", "password": "secret",
+                                               "from_email": from_email})
+        self.assertTrue(ok, msg)
+        if not active:
+            self.conn.execute("UPDATE smtp_servers SET status='disabled' WHERE id=?", (sid,))
+            self.conn.commit()
+        return sid
+
+    def _worker(self):
+        return QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+
+    def _force_due(self, cid):
+        self.conn.execute("UPDATE email_jobs SET available_at=CURRENT_TIMESTAMP"
+                          " WHERE campaign_id=? AND status='pending'", (cid,))
+        self.conn.commit()
+
+    # -- auto-pick ----------------------------------------------------------
+    def test_auto_pick_uses_both_active_servers(self):
+        s1 = self._smtp("S1", "server1@example.com")
+        s2 = self._smtp("S2", "server2@example.com")
+        lid = self._list_with_contacts()
+        cid = self._campaign(lid, batch_size=1, interval=30)
+        camp = svc.get_campaign(self.conn, self.uid, cid)
+        self.assertIsNone(camp["smtp_server_id"])  # no preferred server stored
+        preview = svc.start_preview(self.conn, self.uid, cid)
+        self.assertFalse(preview["smtp_label"])
+        self.assertEqual(preview["smtp_server_count"], 2)
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self._worker().run_once()
+        self.assertEqual(len(FakeSMTP.sent), 2)
+        froms = {str(m["From"]) for m in FakeSMTP.sent}
+        self.assertTrue(any("server1@example.com" in f for f in froms), froms)
+        self.assertTrue(any("server2@example.com" in f for f in froms), froms)
+        # both jobs recorded their sending server + a Message-ID
+        rows = [dict(r) for r in self.conn.execute(
+            "SELECT smtp_server_id, provider_message_id FROM campaign_recipients WHERE campaign_id=?", (cid,))]
+        self.assertEqual({r["smtp_server_id"] for r in rows}, {s1, s2})
+        self.assertTrue(all(r["provider_message_id"] for r in rows), rows)
+
+    # -- pacing reserve ------------------------------------------------------
+    def test_pacing_reserve_unit(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        ok, slot = reserve_pacing(self.conn, 1, 1, 60, 1, now=now)
+        self.assertTrue(ok)
+        self.assertEqual(slot, "2026-12-02 12:00:00")
+        ok, slot = reserve_pacing(self.conn, 1, 1, 60, 1, now=now)
+        self.assertFalse(ok)
+        self.assertEqual(slot, "2026-12-02 12:01:00")
+        # stale slot (past) resets instead of bursting
+        self.conn.execute("UPDATE campaign_smtp_pacing SET slot_at='2026-12-02 11:00:00',"
+                          " reserved_count=1 WHERE campaign_id=1 AND smtp_server_id=1")
+        self.conn.commit()
+        ok, slot = reserve_pacing(self.conn, 1, 1, 60, 1, now=now)
+        self.assertTrue(ok)
+        self.assertEqual(slot, "2026-12-02 12:00:00")
+
+    # -- lifecycle ------------------------------------------------------------
+    def test_pause_then_resume_sends_rest(self):
+        self._smtp("S1", "server1@example.com")
+        lid = self._list_with_contacts(emails=("a@example.com", "b@example.com", "c@example.com"))
+        cid = self._campaign(lid, batch_size=1, interval=60)
+        self.assertTrue(svc.start_campaign(self.conn, self.uid, cid)[0])
+        self._worker().run_once()
+        self.assertEqual(len(FakeSMTP.sent), 1)  # wave 0 only
+        ok, msg = svc.pause_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "paused")
+        ok, msg = svc.resume_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "queued")
+        # pacing defers the burst: force due-times and let the worker
+        # drain the rest, one per pacing slot
+        for _ in range(10):
+            self._force_due(cid)
+            self._worker().run_once()
+            if svc.get_campaign(self.conn, self.uid, cid)["status"] == "completed":
+                break
+        self.assertEqual(len(FakeSMTP.sent), 3)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "completed")
+
+    def test_cancel_cancels_pending_only(self):
+        self._smtp("S1", "server1@example.com")
+        lid = self._list_with_contacts()
+        cid = self._campaign(lid, batch_size=25)
+        self.assertTrue(svc.start_campaign(self.conn, self.uid, cid)[0])
+        ok, msg = svc.cancel_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "cancelled")
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM email_jobs WHERE campaign_id=? AND status='cancelled'",
+            (cid,)).fetchone()[0], 2)
+        self._worker().run_once()
+        self.assertEqual(len(FakeSMTP.sent), 0)
+
+    def test_retry_failed_requeues_and_sends(self):
+        import smtplib
+
+        class FlakySMTP(FakeSMTP):
+            fail = {"b@example.com"}
+
+            def send_message(self, msg):
+                if msg["To"] in FlakySMTP.fail:
+                    raise smtplib.SMTPRecipientsRefused(
+                        {msg["To"]: (550, b"user unknown")})
+                super().send_message(msg)
+
+        self._smtp("S1", "server1@example.com")
+        lid = self._list_with_contacts()
+        cid = self._campaign(lid, batch_size=25)
+        self.assertTrue(svc.start_campaign(self.conn, self.uid, cid)[0])
+        worker = QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FlakySMTP))
+        worker.run_once()
+        self.assertEqual(len(FakeSMTP.sent), 1)  # a sent, b failed at once
+        failed = self.conn.execute(
+            "SELECT * FROM email_jobs WHERE campaign_id=? AND status='failed'", (cid,)).fetchone()
+        self.assertIsNotNone(failed)
+        ok, msg = svc.retry_failed(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.assertEqual(msg, "1 failed send(s) queued for retry.")
+        row = self.conn.execute("SELECT * FROM email_jobs WHERE id=?", (failed["id"],)).fetchone()
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["pacing_reserved"], 0)  # pacing slot cleared
+        FlakySMTP.fail = set()
+        self._force_due(cid)
+        self._worker().run_once()
+        self.assertEqual(len(FakeSMTP.sent), 2)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "completed")
+
+    # -- start blocks -----------------------------------------------------------
+    def test_start_blocked_no_eligible(self):
+        self._smtp("S1", "server1@example.com")
+        lid = self._list_with_contacts()
+        for row in self.conn.execute("SELECT id FROM contacts"):
+            svc.update_contact(self.conn, self.uid, row["id"], status="unsubscribed")
+        cid = self._campaign(lid)
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertFalse(ok)
+        self.assertIn("No eligible recipients", msg)
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "draft")
+
+    # -- test-send / stats -------------------------------------------------------
+    def test_test_send_empty_name_fallback(self):
+        captured = {}
+
+        class CapturingPool:
+            def __init__(self, conn, user_id, preferred=None):
+                pass
+
+            def send_email(self, sender_name, sender_email, to, subject, html, plain, attachments=None):
+                captured["subject"] = subject
+                captured["html"] = html
+                return (True, 1, None)
+
+        cid = self._campaign()  # no list, no sample contact at all
+        ok, msg = svc.test_send(self.conn, self.uid, cid, "nobody@example.com",
+                                smtp_factory=CapturingPool)
+        self.assertTrue(ok, msg)
+        self.assertEqual(captured["subject"], "Hi ")
+        self.assertNotIn("Test", captured["subject"])
+        self.assertNotIn("Test", captured["html"])
+
+    def test_delivery_rate_and_campaign_stats(self):
+        self.assertIsNone(svc.dashboard_summary(self.conn, self.uid)["delivery_rate"])
+        self._smtp("S1", "server1@example.com")
+        lid = self._list_with_contacts()
+        cid = self._campaign(lid, batch_size=25)
+        self.assertTrue(svc.start_campaign(self.conn, self.uid, cid)[0])
+        self._worker().run_once()
+        stats = svc.campaign_stats(self.conn, self.uid, cid)
+        self.assertEqual(stats["job_counts"].get("submitted"), 2)
+        self.assertEqual(stats["sent_count"], 2)
+        self.assertIsNotNone(stats["started_at"])
+        self.conn.execute("UPDATE campaign_recipients SET status='delivered'"
+                          " WHERE campaign_id=? AND email_snapshot='a@example.com'", (cid,))
+        self.conn.commit()
+        svc.refresh_campaign_counts(self.conn, cid)
+        summary = svc.dashboard_summary(self.conn, self.uid)
+        self.assertEqual(summary["delivery_rate"], 50.0)
+
+    # -- delete / edit / queue / pagination ---------------------------------------
+    def test_delete_many_dedupes(self):
+        c1 = self._campaign()
+        c2 = self._campaign()
+        # the duplicate id is tried once, not counted as skipped
+        deleted, skipped = svc.delete_many_campaigns(self.conn, self.uid, [c1, c1, c2])
+        self.assertEqual((deleted, skipped), (2, 0))
+        # a genuinely missing id counts as skipped
+        deleted, skipped = svc.delete_many_campaigns(self.conn, self.uid, [c1, 9999])
+        self.assertEqual((deleted, skipped), (0, 2))
+
+    def test_recipient_for_edit_prefill_and_processing_block(self):
+        self._smtp("S1", "server1@example.com")
+        lid = self._list_with_contacts()
+        cid = self._campaign(lid, batch_size=25)
+        self.assertTrue(svc.start_campaign(self.conn, self.uid, cid)[0])
+        self.assertTrue(svc.pause_campaign(self.conn, self.uid, cid)[0])
+        recip = svc.campaign_recipients(self.conn, self.uid, cid)[0]
+        editable, err = svc.recipient_for_edit(self.conn, self.uid, cid, recip["id"])
+        self.assertIsNone(err, err)
+        self.assertEqual(editable["subject"], "Hi {{first_name}}")  # campaign content
+        self.assertEqual(editable["html_body"], "<p>Hello {{first_name}}</p>")
+        job = self.conn.execute(
+            "SELECT id FROM email_jobs WHERE campaign_recipient_id=?", (recip["id"],)).fetchone()
+        self.conn.execute("UPDATE email_jobs SET status='processing' WHERE id=?", (job["id"],))
+        self.conn.commit()
+        editable, err = svc.recipient_for_edit(self.conn, self.uid, cid, recip["id"])
+        self.assertIsNone(editable)
+        self.assertIn("currently in progress", err)
+        ok, msg = svc.update_recipient_override(self.conn, self.uid, cid, recip["id"],
+                                                subject_override="X")
+        self.assertFalse(ok)
+        self.assertIn("currently in progress", msg)
+
+    def test_pending_queue_only_pending_and_email_search(self):
+        self._smtp("S1", "server1@example.com")
+        lid = self._list_with_contacts()
+        cid = self._campaign(lid, batch_size=1, interval=60)
+        self.assertTrue(svc.start_campaign(self.conn, self.uid, cid)[0])
+        self._worker().run_once()  # wave 0: a sent, b still pending
+        queue = svc.pending_queue(self.conn, self.uid, cid)
+        self.assertEqual(queue["total"], 1)
+        self.assertEqual(queue["items"][0]["email_snapshot"], "b@example.com")
+        self.assertFalse(queue["items"][0]["has_subject_override"])
+        self.assertEqual(svc.pending_queue(self.conn, self.uid, cid, search="First")["total"], 0)
+        self.assertEqual(svc.pending_queue(self.conn, self.uid, cid, search="b@example")["total"], 1)
+
+    def test_list_campaigns_pagination(self):
+        ids = [self._campaign() for _ in range(3)]
+        self.assertEqual(svc.list_campaigns_count(self.conn, self.uid), 3)
+        self.assertEqual(len(svc.list_campaigns(self.conn, self.uid)), 3)
+        self.assertEqual(len(svc.list_campaigns(self.conn, self.uid, page=1, per_page=2)), 2)
+        page2 = svc.list_campaigns(self.conn, self.uid, page=2, per_page=2)
+        self.assertEqual(len(page2), 1)
+        self.assertEqual({c["id"] for c in svc.list_campaigns(self.conn, self.uid)},
+                         set(ids))
 
 
 if __name__ == "__main__":

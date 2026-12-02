@@ -86,6 +86,17 @@ is now cloned exactly:
   never silently.
 - **Defaults match the web:** send interval **30 s**, batch size **1**
   (per SMTP), both clamped to the web ranges (30–86400 s, 1–200).
+  A new campaign starts as **"Untitled Campaign"** with the web's
+  default HTML body (`<h1>Hello!</h1><p>Write your email content here.</p>`).
+- **SMTP is Automatic — never a required choice:** the campaign dialog's
+  server field is "SMTP server (optional — Automatic: all active
+  servers)" and its default is "Automatic — use all active servers
+  (pool)". Picking nothing stores **no** preferred server, and
+  Start / Resume / Retry / test-send then auto-use every active server
+  in the pool (round-robin, web pacing). Picking a server only tries it
+  first — the pool is still the fallback. The start confirmation and
+  the workspace detail line both show
+  "Automatic (active SMTP pool — N server(s))" or the preferred label.
 - **Pacing, not a burst:** starting snapshots eligible recipients and
   creates one `email_jobs` row each, staggered in waves of
   `active_servers × batch_size`, each wave `send_interval_seconds` after
@@ -93,7 +104,12 @@ is now cloned exactly:
   server assigned round-robin inside each wave. The worker only sends
   jobs whose `available_at` is due, and re-reads the campaign status
   before each send — pausing releases claimed jobs back to `pending`,
-  cancelling marks them `cancelled`.
+  cancelling marks them `cancelled`. On top of the wave staggering, the
+  worker reserves a per-(campaign, server) pacing slot
+  (`campaign_smtp_pacing`, web `CampaignSmtpPacingRepository::reserve`:
+  up to `batch_size` sends per slot, then the slot advances by the
+  interval; a stale slot is discarded, so a resumed/retried campaign
+  sends one mail immediately instead of catching up in a burst).
 - **Progress:** the workspace shows a live progress bar and
   Total / Submitted / Failed / Pending tiles, refreshed every 4 s
   (web polls the same way). The Recipients window is the web's
@@ -193,7 +209,7 @@ Every web feature, read from the web source (`email-blaster-web/`:
 | SMTP Servers: CRUD, test, reactivate, CSV import, provider presets | Same | Same |
 | SMTP Servers: bounce IMAP fields | Not in UI | Not in UI — web form does not expose them either (backend columns only) |
 | SMTP Servers: pool scope own-only-else-global, preferred first, LRU | Global OR own combined, id order | Web scope + ordering |
-| SMTP Servers: per-server pacing slots (`campaign_smtp_pacing`) | No pacing slots | Not cloned — `available_at` staggering is the desktop equivalent; documented, no double-pacing |
+| SMTP Servers: per-server pacing slots (`campaign_smtp_pacing`) | No pacing slots | Implemented in round 3 (see below) — `reserve_pacing()` in `queue_worker.py`, one row per (campaign, server) |
 | SMTP Backup: submit/list/import/import-mine/my count/reveal (admin, audited)/add-to-pool/bulk | Same | Same |
 | Settings: queue batch/delay/max attempts/backoff, app name, registration flag | Same | Same + `csv_max_size_bytes` and timezone (IANA, validated) |
 | Settings: `csv_max_size_bytes`/timezone/debug/session | No UI | CSV size + timezone added; debug/session are web-server concepts, config-only |
@@ -243,6 +259,58 @@ Second pass over the two remaining audit reports (contacts-lists-templates-SMTP-
 | Attachments: MIME detected from content (finfo), no draft-only gate, relative storage path, list returns only id/filename/mime/size/created | Extension-only check, draft-only gate, absolute path, full rows | Magic-byte sniffing (PDF/PNG/JPEG/GIF/ZIP/OLE + text detection), any-status upload, relative path, web list shape |
 | Test-send sample: campaign-recipient snapshot first, then contact, then first eligible; test vars filtered to `variable1–10` | Contact first, fallback "Test User", unfiltered vars | Web priority + filtering |
 
+### Audit round 3 (2026-12-02) — campaign workflow + auto-pick SMTP
+
+Third pass, campaign-only: the web campaign code read line by line
+(`public/campaigns.php`, `public/assets/js/campaigns.js`,
+`campaign-history.js`, `CampaignController.php`,
+`CampaignLifecycleController.php`, `AttachmentController.php`,
+`CampaignService.php`, `CampaignLifecycleService.php`,
+`CampaignRecipientOverrideService.php`, `QueueService.php`,
+`SmtpProvider.php`, `SmtpServerPool.php`, `CampaignRepository.php`,
+`CampaignRecipientRepository.php`, `EmailJobRepository.php`,
+`CampaignSmtpPacingRepository.php`, `workers/campaign-worker.php`,
+`retry-worker.php`, `campaign-worker-daemon.php`,
+`public/api/campaigns/*.php`) against desktop `services.py`,
+`queue_worker.py`, `smtp_sender.py`, `pages_campaigns.py`.
+Shahzad's own UI update (commit `6f6e3f5`, on top of `f02a3d40`) was
+pulled first and preserved: light palette retuned to accent `#087f6c`
+/ bg `#f3f4f6` / text `#111827`, brighter sidebar text, responsive
+`FormDialog` (640 px min, label wraplength), darker Dashboard colours.
+
+| Web behaviour | Desktop before | Desktop after |
+|---|---|---|
+| SMTP auto-pick: create/edit default is `Automatic (active SMTP pool)`, `smtp_server_id: null`; no path requires a preferred server | Dialog forced a choice — first option "(pool default)", server shown as host, no SMTP line in workspace detail | Field renamed "SMTP server (optional — Automatic: all active servers)", default "Automatic — use all active servers (pool)", options show `Label — from_email`; Automatic stores NULL; start confirmation + workspace detail show "Automatic (active SMTP pool — N server(s))"; a stored preference for a deactivated server falls back to Automatic |
+| Per-server pacing slots (`campaign_smtp_pacing` + `pacing_reserved`) | Table + column existed, no code used them; resume/retry could burst | `reserve_pacing()` mirrors web `CampaignSmtpPacingRepository::reserve` (clamp interval 30–86400, batch 1–200; stale slot resets; full slot defers to slot time); worker reserves before each send, deferred jobs return to `pending` with `pacing_reserved=1` (not counted sent/failed); retry clears `pacing_reserved`; a quarantined server mid-batch reschedules remaining pending jobs over the smaller pool |
+| Error classification (web `SmtpServerPool::isServerLevelError`) | Bare `550`–`554`, `5.7.1`, `relay denied` treated as recipient faults | Those are server-level in web (incl. Gmail daily-limit 550 and `relay access denied` → rotate + quarantine); recipient markers are the web list (`user unknown`, `mailbox unavailable`, `5.1.1`, …); code regex kept after the recipient check |
+| SMTP timeout | 15 s | 20 s (web) |
+| From display name | Server `from_name` only | Campaign `sender_name` when set, else server `from_name` |
+| `provider_message_id` | Always NULL on success | Real `Message-ID` (`make_msgid`, server host domain) stored on the recipient |
+| `delivery_failures` counter | Incremented on failure | Never incremented (web never does) |
+| Success path `attempts` | Incremented | Left untouched (web `markSubmitted`); only the failure path increments |
+| Plain-text / subject / HTML overrides | `or` fallback (empty override re-applied campaign body) | Explicit `is not None` (web `??`) |
+| `delivery_rate` | `delivered / total_recipients`, `0.0` when empty | `delivered / submitted × 100`, `null` when submitted is 0 (web `summaryForUser`) |
+| `submitted_count` recompute | Excluded `delivered` recipients | Includes them — web's counter is cumulative at accept time and is never decremented on delivery |
+| Campaign stats endpoint | Recipient counts only | + job counts, submitted/sent/failed/delivered/bounced, started/completed |
+| Delete campaign | Check-then-delete (race with worker claim) | One atomic `DELETE … AND NOT EXISTS (processing job)` |
+| Bulk delete | No dedupe | Ids deduped preserving order; still capped at 1000 |
+| Recipient override edit | No `processing` check, no prefill helper | Blocked while the job is `processing` (web message); new `recipient_for_edit()` returns override-or-campaign subject/body/plain for the editor |
+| Pending queue | Included recipients whose job was already sent; searched name too; ordered by recipient id; no override flags | Only `cr.status='pending'` with a pending/processing job; email-only search; ordered by job id; `has_subject_override` / `has_html_body_override` / `has_plain_text_body_override` flags |
+| Retry failed | Message "reset to pending", pacing slot kept | Message "N failed send(s) queued for retry.", `pacing_reserved` cleared |
+| Resume a finished campaign | Audited both `campaign_resumed` and `campaign_resumed_completed` | Only `campaign_resumed_completed` (web) |
+| Test-send sample | Invented "Test User" when no sample; tier-3 sample was first eligible by id; `name` in allowed vars | Empty first/last name when no sample (web); tier-3 ordered by custom-data, then name, then id; `name` removed from allowed test variables |
+| Campaign edit validation order | Status gate first | Delivery validation (interval/batch/SMTP) first, then the draft/paused gate (web `CampaignService::update`) |
+| Delivery-settings errors | One combined "Choose an active SMTP server and valid sending pace." | Split messages (pace vs SMTP) so it never implies a server is required |
+| Campaign list | All rows, no pagination | Optional pagination (page/per_page, default all) + `list_campaigns_count()`; UI: 25/page with Prev/Next, Created column, empty-state placeholder |
+| Dashboard recent campaigns | No Failed column, no click-through | Failed column added; double-click opens the campaign workspace |
+| Recipient queue editor | Prefill from override-or-blank; button only | Prefill via `recipient_for_edit()` (override else campaign content); double-click a row also opens the editor; progress polls while `paused` too |
+| Attachments window | Raw byte sizes, no total, no empty state | Sizes in KB, "Total: X KB of 7 MB" label, empty-state text |
+| Create-campaign defaults | Blank name/body | `Untitled Campaign` + web default HTML body |
+| List picker | Name only | `Name (N contacts)` with member counts |
+| Worker id | Set in `__init__` from the main-thread ident | Set in `run()` from the worker thread ident (two workers no longer share an id) |
+| Unique index `(campaign_id, contact_id)` on `campaign_recipients` | None | Added in `init_db` (web `uq_campaign_contact`; tolerates pre-existing duplicates) |
+| Tests | 44 | **56** — new `CampaignRound3Test`: auto-pick (2 servers, both used, Message-IDs stored), pacing-reserve unit test, pause→resume sends the rest, cancel, retry (incl. pacing cleared), start blocked with exact reasons (no list / no SMTP / no eligible), test-send empty fallback, delivery_rate, stats job counts, delete-many dedupe, recipient-edit processing block, pending-queue filter, list pagination |
+
 ### Genuinely not clonable on desktop (and why)
 
 | Web feature | Desktop |
@@ -256,7 +324,7 @@ Second pass over the two remaining audit reports (contacts-lists-templates-SMTP-
 | CSV import (5 MB, 20,000 rows, dup/invalid/suppressed detection) | Identical rules |
 | SMTP backup pool / contributions | Identical; on desktop all users share one local database, so "contributions" are local users |
 | callx-widget softphone | Excluded (unrelated bundle) |
-| Light theme, teal accent `#49aa9a` (Shahzad's UI update, commit `960917f9`) | Kept — never revert |
+| Light theme (Shahzad's UI updates, commits `960917f` then `6f6e3f5`) | Kept — never revert; current palette accent `#087f6c`, bg `#f3f4f6`, text `#111827` |
 | Contacts pagination (25/page, web) | Implemented (25/page, Prev/Next, total count) |
 | Campaign tabs / autosave (web workspace keeps several unsaved tabs) | Not implemented — desktop edits one campaign at a time via a Save dialog; test-send uses the saved campaign, not unsaved editor text |
 | Test-send on an unsaved draft (web sends from the form, campaign optional) | Desktop test-send uses the saved campaign only — save the campaign first, then Test Send |
@@ -264,7 +332,7 @@ Second pass over the two remaining audit reports (contacts-lists-templates-SMTP-
 | XLSX import (web accepts .xlsx via PhpSpreadsheet) | CSV only — stdlib-only desktop has no spreadsheet reader |
 | Template / Campaign HTML preview (web sandboxed iframe) | Implemented — personalised HTML opens rendered in your default browser ("Open rendered HTML preview in browser" / "Preview HTML"); tkinter itself cannot render HTML, so the browser is the renderer |
 | SMTP password storage (web AES-256-GCM) | XOR obfuscation with gitignored `.smtp_key` — stdlib has no AES; documented in Security notes |
-| Per-server pacing slots (`campaign_smtp_pacing` table) | Not cloned — `available_at` staggering gives the same pacing; adding slots on top would double-pace sends |
+| Per-server pacing slots (`campaign_smtp_pacing` table) | Implemented in round 3 — `reserve_pacing()` in `queue_worker.py`, one row per (campaign, server); `available_at` wave staggering kept alongside it, exactly like web (waves + slots, not either/or) |
 | CSV error-report download in import preview | Preview already lists invalid/duplicate rows on screen; no file download |
 
 ## Security notes
