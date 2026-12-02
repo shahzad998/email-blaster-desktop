@@ -40,6 +40,14 @@ Windows needs for IANA names such as Asia/Karachi. `--windowed` hides the
 console window; drop it for one build if the app ever fails to start and
 you need to see the error. First build takes a couple of minutes.
 
+Rebuild after every change with the same command (added `--clean` so no
+stale files survive, and `--noconfirm` so it never asks before overwriting),
+or just double-click `build-exe.bat` in the project folder:
+
+```bat
+python -m PyInstaller --clean --noconfirm --onefile --windowed --name EmailBlaster --collect-data tzdata main.py
+```
+
 ## Run the tests (no GUI needed)
 
 ```bat

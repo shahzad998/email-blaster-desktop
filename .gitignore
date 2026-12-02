@@ -6,5 +6,9 @@ email_blaster.db-*
 settings.json
 __pycache__/
 *.pyc
+# PyInstaller build output — never commit
+build/
+dist/
+*.spec
 storage/attachments/*
 !storage/attachments/.gitkeep
