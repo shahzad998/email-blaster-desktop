@@ -127,6 +127,91 @@ def logout(conn, user_id):
     _audit(conn, user_id, "logout", "user", user_id)
 
 
+# ------------------------------------------------------------------ sessions
+# Desktop equivalent of the web PHP session cookie: after a successful
+# login the app stays signed in for 24 hours, so the login form does
+# not appear on every launch. A random token is created per login;
+# only its SHA-256 hash is stored in the DB (user_sessions table) and
+# the token value itself lives in the gitignored .session.json file
+# next to the DB. No password is ever written to the session file.
+def create_session(conn, user_id: int, session_path=None) -> str:
+    import hashlib
+    import json
+    import os
+    import secrets
+    from .config import SESSION_HOURS, SESSION_PATH
+    session_path = session_path or SESSION_PATH
+    token = secrets.token_hex(32)
+    expires = (datetime.now(timezone.utc)
+               + timedelta(hours=SESSION_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("DELETE FROM user_sessions WHERE user_id=?", (user_id,))
+    conn.execute("DELETE FROM user_sessions WHERE expires_at <= ?",
+                 (datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),))
+    conn.execute("INSERT INTO user_sessions (token_hash, user_id, expires_at)"
+                 " VALUES (?,?,?)",
+                 (hashlib.sha256(token.encode()).hexdigest(), user_id, expires))
+    conn.commit()
+    try:
+        with open(session_path, "w", encoding="utf-8") as f:
+            json.dump({"user_id": user_id, "token": token}, f)
+        os.chmod(session_path, 0o600)
+    except OSError:
+        pass
+    return token
+
+
+def load_session(conn, session_path=None):
+    """Return the signed-in user if a valid, unexpired session exists,
+    else None. A missing/corrupt/tampered/expired session, or a user
+    who no longer exists or is no longer active, all mean None —
+    the login form is shown instead."""
+    import hashlib
+    import json
+    import os
+    from .config import SESSION_PATH
+    session_path = session_path or SESSION_PATH
+    try:
+        with open(session_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        token, user_id = saved["token"], int(saved["user_id"])
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+    row = conn.execute(
+        "SELECT * FROM user_sessions WHERE token_hash=?",
+        (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+    if not row or int(row["user_id"]) != user_id:
+        return None
+    if (row["expires_at"] or "") <= datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"):
+        destroy_session(conn, session_path)
+        return None
+    user = get_user(conn, user_id)
+    if not user or user.get("status") != "active":
+        return None
+    return user
+
+
+def destroy_session(conn, session_path=None):
+    """Remove the session row and the local session file (log out)."""
+    import hashlib
+    import json
+    import os
+    from .config import SESSION_PATH
+    session_path = session_path or SESSION_PATH
+    try:
+        with open(session_path, encoding="utf-8") as f:
+            token = json.load(f).get("token")
+        if token:
+            conn.execute("DELETE FROM user_sessions WHERE token_hash=?",
+                         (hashlib.sha256(token.encode()).hexdigest(),))
+            conn.commit()
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        pass
+    try:
+        os.remove(session_path)
+    except OSError:
+        pass
+
+
 def get_user(conn, user_id: int):
     row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
     return _public_user(row)

@@ -18,7 +18,16 @@ def main():
     conn = connect(DB_PATH)
     init_db(conn)
     root = tk.Tk()
-    run_login(root, conn)
+    # 24-hour session: a valid saved login skips the login form
+    # entirely (see auth.create_session); otherwise sign in as usual.
+    from app import auth as auth_mod  # noqa: E402
+    user = auth_mod.load_session(conn)
+    if user:
+        from app.ui.app import App  # noqa: E402
+        App(root, conn, user)
+        root.mainloop()
+    else:
+        run_login(root, conn)
 
 
 if __name__ == "__main__":

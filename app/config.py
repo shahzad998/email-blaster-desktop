@@ -32,6 +32,12 @@ DEFAULTS = {
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 DB_PATH = os.path.join(BASE_DIR, "email_blaster.db")
+# Login session (24 h): a random token whose hash lives in the DB
+# (user_sessions) and whose value lives in this gitignored file next
+# to the DB. The file alone is useless without the DB row, and the
+# row alone is useless without the file.
+SESSION_PATH = os.path.join(BASE_DIR, ".session.json")
+SESSION_HOURS = 24
 ATTACHMENTS_DIR = os.path.join(BASE_DIR, "storage", "attachments")
 
 

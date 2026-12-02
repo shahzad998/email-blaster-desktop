@@ -50,6 +50,7 @@ def run_login(root, conn):
         if not ok:
             status.config(text=msg)
             return
+        auth.create_session(conn, user["id"])
         for w in root.winfo_children():
             w.destroy()
         App(root, conn, user)

@@ -2,6 +2,7 @@
 email_blaster.db
 email_blaster.db-*
 .smtp_key
+.session.json
 settings.json
 __pycache__/
 *.pyc

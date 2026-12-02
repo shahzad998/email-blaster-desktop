@@ -303,9 +303,21 @@ class CampaignsPage(ttk.Frame):
         smtp_text = (f"Preferred SMTP: {preview['smtp_label']}"
                      if preview and preview.get("smtp_label")
                      else f"Automatic (active SMTP pool — {preview['smtp_server_count'] if preview else 0} server(s))")
+        # The mail goes out from the SMTP server's own identity — the
+        # campaign no longer asks for a sender email at all.
+        if c.get("sender_email"):
+            from_text = f"{c['sender_name']} <{c['sender_email']}>"
+        elif c.get("smtp_server_id"):
+            srv = next((s for s in svc.list_smtp_servers(self.app.conn, self.app.user)
+                        if s["id"] == c["smtp_server_id"]), None)
+            from_text = (f"{c['sender_name'] or srv['label']} <{srv['from_email']}>"
+                         if srv else (c["sender_name"] or "SMTP server identity"))
+        else:
+            from_text = (f"{c['sender_name']} via the sending SMTP server"
+                         if c.get("sender_name") else "Sending SMTP server's identity")
         self.detail.config(
             text=f"#{c['id']}  {c['name']}  —  {c['status'].upper()}\n"
-                 f"Subject: {c['subject']}\nFrom: {c['sender_name']} <{c['sender_email']}>\n"
+                 f"Subject: {c['subject']}\nFrom: {from_text}\n"
                  f"SMTP: {smtp_text}\n"
                  f"List: {lists.get(c['contact_list_id'], '—')}   "
                  f"Interval: {c['send_interval_seconds']}s   Batch: {c['batch_size']}\n"
@@ -393,8 +405,7 @@ class CampaignsPage(ttk.Frame):
         dlg = FormDialog(self, "Campaign", [
             ("name", "Name", "text", None),
             ("subject", "Subject (supports {{first_name}} {{last_name}} {{email}} {{variable1}}–{{variable10}})", "text", None),
-            ("sender_name", "Sender name", "text", None),
-            ("sender_email", "Sender email (actual From is the SMTP server's identity; a different sender email becomes Reply-To — blank means no Reply-To)", "text", None),
+            ("sender_name", "Sender name (display name — the email address always comes from the SMTP server)", "text", None),
             ("list", "Recipient list", "combo", list_names),
             ("smtp_server", "SMTP server (optional — Automatic: all active servers)", "combo", server_names),
             ("template", "Load from template (optional)", "combo", tpl_names),
@@ -407,7 +418,11 @@ class CampaignsPage(ttk.Frame):
             return None
         r = dlg.result
         data = {"name": r["name"], "subject": r["subject"],
-                "sender_name": r["sender_name"], "sender_email": r["sender_email"],
+                "sender_name": r["sender_name"],
+                # No sender-email field: the mail always goes out from
+                # the SMTP server's own identity (see SmtpPool). Any
+                # old stored sender email is cleared on edit.
+                "sender_email": "",
                 "html_body": r["html_body"], "plain_text_body": r["plain_text_body"],
                 "send_interval_seconds": r["send_interval_seconds"] or "30",
                 "batch_size": r["batch_size"] or "1"}
@@ -606,7 +621,7 @@ class CampaignsPage(ttk.Frame):
         if not c:
             return
         dlg = FormDialog(self, "Send Test Email", [("email", "Send test to", "text", None)],
-                         {"email": c["sender_email"]}, self.app.pal)
+                         {"email": self.app.user["email"]}, self.app.pal)
         if not dlg.result:
             return
         ok, msg = svc.test_send(self.app.conn, self.app.user["id"], c["id"], dlg.result["email"])

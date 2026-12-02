@@ -605,7 +605,9 @@ def _validate_delivery_settings(conn, user_id, data: dict) -> str | None:
 
 def validate_campaign(data: dict) -> str | None:
     """CampaignService::validate — name<=190, subject<=255 required,
-    sender_name<=150, sender_email valid <=190, html_body required."""
+    sender_name<=150, html_body required. sender_email is no longer
+    collected at all (the mail goes out from the SMTP server's own
+    identity); a legacy stored value is still format-checked if present."""
     if not (data.get("name") or "").strip():
         return "Campaign name is required."
     if len(data["name"]) > 190:

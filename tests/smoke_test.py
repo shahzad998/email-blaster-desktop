@@ -645,6 +645,58 @@ class CampaignStartTest(unittest.TestCase):
         self.assertEqual(new_camp["total_recipients"], 0)
 
 
+class SessionTest(unittest.TestCase):
+    """24-hour login session: a valid saved login skips the login form;
+    expired, tampered or destroyed sessions (or a suspended user) do not."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+        self.session_path = os.path.join(self.tmp.name, "session.json")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_create_then_load_returns_user(self):
+        auth.create_session(self.conn, self.uid, self.session_path)
+        loaded = auth.load_session(self.conn, self.session_path)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["id"], self.uid)
+        self.assertNotIn("password_hash", loaded)
+
+    def test_tampered_token_is_rejected(self):
+        auth.create_session(self.conn, self.uid, self.session_path)
+        import json
+        with open(self.session_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        saved["token"] = "0" * 64
+        with open(self.session_path, "w", encoding="utf-8") as f:
+            json.dump(saved, f)
+        self.assertIsNone(auth.load_session(self.conn, self.session_path))
+
+    def test_expired_session_is_rejected_and_cleared(self):
+        auth.create_session(self.conn, self.uid, self.session_path)
+        self.conn.execute("UPDATE user_sessions SET expires_at='2000-01-01 00:00:00'")
+        self.conn.commit()
+        self.assertIsNone(auth.load_session(self.conn, self.session_path))
+        self.assertFalse(os.path.exists(self.session_path))
+
+    def test_destroyed_session_is_rejected(self):
+        auth.create_session(self.conn, self.uid, self.session_path)
+        auth.destroy_session(self.conn, self.session_path)
+        self.assertIsNone(auth.load_session(self.conn, self.session_path))
+
+    def test_suspended_user_session_is_rejected(self):
+        auth.create_session(self.conn, self.uid, self.session_path)
+        auth.set_user_status(self.conn, self.uid, self.uid, "suspended")
+        self.assertIsNone(auth.load_session(self.conn, self.session_path))
+
+
 class AuthGuardsTest(unittest.TestCase):
     """Web auth guards: password_hash never leaves auth functions,
     logout is audited, set-smtp-permission guards."""
@@ -1143,6 +1195,19 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertEqual(slot, "2026-12-02 12:00:00")
 
     # -- lifecycle ------------------------------------------------------------
+    def test_campaign_create_needs_no_sender_email(self):
+        # The campaign form no longer asks for a sender email: the mail
+        # always goes out from the SMTP server's own identity.
+        lid = self._list_with_contacts(emails=("a@example.com",))
+        ok, msg, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi", "sender_name": "MailerPro",
+            "html_body": "<p>Hello</p>", "contact_list_id": lid,
+            "batch_size": 1, "send_interval_seconds": 30})
+        self.assertTrue(ok, msg)
+        camp = svc.get_campaign(self.conn, self.uid, cid)
+        self.assertEqual(camp["sender_email"], "")
+        self.assertEqual(camp["status"], "draft")
+
     def test_delete_smtp_server_reports_and_clears_references(self):
         # "Server delete ni hoty": the old delete returned a bare bool
         # that the UI ignored, so a refused delete looked exactly like

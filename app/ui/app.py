@@ -141,11 +141,16 @@ class App:
 
     def logout(self):
         # Web POST /api/auth/logout.php — audits "logout" before the
-        # session ends. The Tk root cannot be reused after destroy, so
-        # logging out closes the app; relaunch with `python main.py` to
-        # sign in again.
+        # session ends. The 24-hour session is destroyed too, so the
+        # next launch shows the login form again. The Tk root cannot
+        # be reused after destroy, so logging out closes the app;
+        # relaunch with `python main.py` to sign in again.
         try:
             auth.logout(self.conn, self.user["id"])
+        except Exception:
+            pass
+        try:
+            auth.destroy_session(self.conn)
         except Exception:
             pass
         self.close()
