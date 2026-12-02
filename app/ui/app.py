@@ -49,7 +49,7 @@ class App:
                  bg="#292b2e", fg="#ffffff", font=("Segoe UI", 16, "bold")).pack(
                      anchor="w", padx=18, pady=(24, 4))
         tk.Label(sidebar, text=f"{user['name']}  ·  {user['role']}",
-                 bg="#292b2e", fg="#a9adb3", font=("Segoe UI", 9)).pack(
+                 bg="#292b2e", fg="#d1d5db", font=("Segoe UI", 9)).pack(
                      anchor="w", padx=18, pady=(0, 20))
 
         self.pages: dict[str, ttk.Frame] = {}
@@ -71,7 +71,7 @@ class App:
         for group, items in groups:
             if not items:
                 continue
-            tk.Label(sidebar, text=group.upper(), bg="#292b2e", fg="#777d85",
+            tk.Label(sidebar, text=group.upper(), bg="#292b2e", fg="#aeb8c4",
                      font=("Segoe UI", 8, "bold")).pack(
                          anchor="w", padx=18, pady=(12, 4))
             for key, label, cls in items:
@@ -85,7 +85,7 @@ class App:
                 btn.pack(fill="x", padx=10, pady=1)
                 self.buttons[key] = btn
         tk.Label(sidebar, text="Worker running  ·  Local database",
-                 bg="#292b2e", fg="#777d85", font=("Segoe UI", 8)).pack(
+                 bg="#292b2e", fg="#aeb8c4", font=("Segoe UI", 8)).pack(
                      side="bottom", anchor="w", padx=18, pady=(0, 8))
         ttk.Button(sidebar, text="Log out", style="Sidebar.TButton",
                    command=self.logout).pack(side="bottom", fill="x", padx=10, pady=10)

@@ -15,11 +15,11 @@ DARK = {
     "success": "#34d399", "danger": "#f87171", "warning": "#fbbf24",
 }
 LIGHT = {
-    "bg": "#f5f6f8", "panel": "#ffffff", "panel_alt": "#f1f3f5",
-    "input": "#ffffff", "border": "#e5e7eb", "border_strong": "#d1d5db",
-    "text": "#292b2e", "text2": "#6b7280", "muted": "#9ca3af",
-    "accent": "#49aa9a", "accent_strong": "#379886", "accent_fg": "#ffffff",
-    "success": "#059669", "danger": "#dc2626", "warning": "#d97706",
+    "bg": "#f3f4f6", "panel": "#ffffff", "panel_alt": "#e7ebef",
+    "input": "#ffffff", "border": "#cbd2da", "border_strong": "#aeb8c4",
+    "text": "#111827", "text2": "#374151", "muted": "#64748b",
+    "accent": "#087f6c", "accent_strong": "#066655", "accent_fg": "#ffffff",
+    "success": "#047857", "danger": "#b91c1c", "warning": "#b45309",
 }
 
 

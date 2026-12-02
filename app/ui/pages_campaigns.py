@@ -27,8 +27,8 @@ class DashboardPage(ttk.Frame):
         self.cards.pack(fill="x", pady=(0, 18))
         self.card_labels = {}
         for i, (key, color) in enumerate([
-                ("total", pal["accent"]), ("running", "#d4a84e"),
-                ("completed", "#5a9c7a"), ("draft", "#8993a0")]):
+                ("total", pal["accent"]), ("running", "#b7791f"),
+                ("completed", "#168047"), ("draft", "#586474")]):
             title = key.replace("_", " ").title()
             f = tk.Frame(self.cards, bg=pal["panel"], highlightbackground=pal["border"],
                          highlightthickness=1, padx=18, pady=15)
@@ -44,8 +44,8 @@ class DashboardPage(ttk.Frame):
         self.cards2 = ttk.Frame(self)
         self.cards2.pack(fill="x", pady=(0, 18))
         for i, (key, color) in enumerate([
-                ("total_recipients", pal["accent"]), ("submitted", "#5a9c7a"),
-                ("failed", "#e8756d"), ("bounced", "#d4a84e")]):
+                ("total_recipients", pal["accent"]), ("submitted", "#168047"),
+                ("failed", "#c2413b"), ("bounced", "#b45309")]):
             title = key.replace("_", " ").title()
             f = tk.Frame(self.cards2, bg=pal["panel"], highlightbackground=pal["border"],
                          highlightthickness=1, padx=18, pady=15)
@@ -134,7 +134,7 @@ class DashboardPage(ttk.Frame):
             return
         values = list(self.chart_values.items())
         maximum = max((value for _, value in values), default=0) or 1
-        colors = [self.app.pal["accent"], "#d4a84e", "#e8756d", "#8993a0"]
+        colors = [self.app.pal["accent"], "#b7791f", "#c2413b", "#586474"]
         baseline = height - 34
         top = 24
         slot = width / len(values)
