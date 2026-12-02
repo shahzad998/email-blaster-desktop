@@ -988,8 +988,12 @@ def pause_campaign(conn, user_id, campaign_id):
     (No 'already finished -> completed' shortcut: the web service just
     pauses; the worker marks it completed when no jobs are left.)"""
     camp = get_campaign(conn, user_id, campaign_id)
-    if not camp or camp["status"] not in ("queued", "running"):
-        return False, "Campaign not found or not currently running."
+    if not camp:
+        return False, "Campaign not found."
+    if camp["status"] not in ("queued", "running"):
+        return False, (f"Cannot pause — this campaign is {camp['status'].upper()}."
+                       " Pause only works while a campaign is queued or running."
+                       " Start a draft first, then pause it.")
     _set_status(conn, campaign_id, "paused")
     _audit(conn, user_id, "campaign_paused", "campaign", campaign_id)
     conn.commit()
@@ -1002,8 +1006,11 @@ def resume_campaign(conn, user_id, campaign_id):
     If nothing is outstanding, the campaign was already finished: mark it
     completed here instead of leaving it queued forever."""
     camp = get_campaign(conn, user_id, campaign_id)
-    if not camp or camp["status"] != "paused":
-        return False, "Campaign not found or not currently paused."
+    if not camp:
+        return False, "Campaign not found."
+    if camp["status"] != "paused":
+        return False, (f"Cannot resume — this campaign is {camp['status'].upper()}."
+                       " Resume only works on a paused campaign.")
     conn.execute(
         "UPDATE email_jobs SET pacing_reserved=0 WHERE campaign_id=?"
         " AND status IN ('pending','processing')", (campaign_id,))
@@ -1030,8 +1037,11 @@ def resume_campaign(conn, user_id, campaign_id):
 def cancel_campaign(conn, user_id, campaign_id):
     """Web CampaignRepository::cancel — only queued/running/paused."""
     camp = get_campaign(conn, user_id, campaign_id)
-    if not camp or camp["status"] not in ("queued", "running", "paused"):
-        return False, "Campaign not found or already finished."
+    if not camp:
+        return False, "Campaign not found."
+    if camp["status"] not in ("queued", "running", "paused"):
+        return False, (f"Cannot cancel — this campaign is {camp['status'].upper()}"
+                       " and already finished.")
     cur = conn.execute(
         "UPDATE email_jobs SET status='cancelled' WHERE campaign_id=?"
         " AND status='pending'", (campaign_id,))
@@ -1054,7 +1064,8 @@ def retry_failed(conn, user_id, campaign_id):
     if not camp:
         return False, "Campaign not found."
     if camp["status"] in ("draft", "cancelled"):
-        return False, "Cannot retry a draft or cancelled campaign."
+        return False, (f"Cannot retry a {camp['status']} campaign."
+                       " Retry works on a completed or failed campaign.")
     failed = conn.execute(
         "SELECT cr.id FROM campaign_recipients cr JOIN email_jobs j"
         " ON j.campaign_recipient_id=cr.id WHERE cr.campaign_id=?"

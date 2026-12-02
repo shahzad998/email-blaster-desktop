@@ -309,7 +309,11 @@ pulled first and preserved: light palette retuned to accent `#087f6c`
 | List picker | Name only | `Name (N contacts)` with member counts |
 | Worker id | Set in `__init__` from the main-thread ident | Set in `run()` from the worker thread ident (two workers no longer share an id) |
 | Unique index `(campaign_id, contact_id)` on `campaign_recipients` | None | Added in `init_db` (web `uq_campaign_contact`; tolerates pre-existing duplicates) |
-| Tests | 44 | **56** — new `CampaignRound3Test`: auto-pick (2 servers, both used, Message-IDs stored), pacing-reserve unit test, pause→resume sends the rest, cancel, retry (incl. pacing cleared), start blocked with exact reasons (no list / no SMTP / no eligible), test-send empty fallback, delivery_rate, stats job counts, delete-many dedupe, recipient-edit processing block, pending-queue filter, list pagination |
+| Tests | 44 | **57** — new `CampaignRound3Test`: auto-pick (2 servers, both used, Message-IDs stored), pacing-reserve unit test, pause→resume sends the rest, cancel, retry (incl. pacing cleared), start blocked with exact reasons (no list / no SMTP / no eligible), test-send empty fallback, delivery_rate, stats job counts, delete-many dedupe, recipient-edit processing block, pending-queue filter, list pagination; plus a regression test for the `start_preview` crash on a campaign with a preferred server (desktop has no `is_active` column — active servers use `status='active'`) |
+
+### Fix 2026-12-02 — dead-tap lifecycle buttons
+
+Shahzad tapped Pause and nothing happened at all: the workspace greyed out every lifecycle button that did not fit the campaign's current status, and a disabled ttk button swallows the click with zero feedback (a draft campaign shows Pause greyed out). All lifecycle buttons are now always clickable; the service validates the status and pops the exact reason instead — e.g. tapping Pause on a draft says "Cannot pause — this campaign is DRAFT. Pause only works while a campaign is queued or running. Start a draft first, then pause it." Resume / Cancel / Retry report their status the same way. No behaviour changed for valid clicks.
 
 ### Genuinely not clonable on desktop (and why)
 

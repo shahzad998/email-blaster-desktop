@@ -341,26 +341,13 @@ class CampaignsPage(ttk.Frame):
         self._update_buttons(c["status"])
 
     def _update_buttons(self, status):
-        """Web lifecycleButtonsHtml — only the buttons valid for the
-        current status are enabled; the rest are greyed out instead of
-        failing after a click."""
-        enabled = {
-            "Edit": status in ("draft", "paused"),
-            "Preview HTML": status is not None,
-            "Test Send": status is not None,
-            "Pause": status in ("queued", "running"),
-            "Resume": status == "paused",
-            "Cancel": status in ("queued", "running", "paused"),
-            "Retry Failed": status in ("completed", "failed"),
-            "Restart as Draft": status in ("completed", "failed", "cancelled"),
-            "Recipients": status is not None,
-            "Attachments": status is not None,
-            "Save as Template": status is not None,
-            "Delete": status in ("draft", "paused", "completed", "cancelled", "failed"),
-            "Delete selected": True,
-        }
-        for label, btn in self._action_buttons.items():
-            btn.config(state="normal" if enabled.get(label, True) else "disabled")
+        """Lifecycle buttons are ALWAYS clickable. A disabled ttk button
+        swallows the click with zero feedback — Shahzad reported tapping
+        Pause did nothing at all. The handlers themselves validate the
+        status and show the exact reason (e.g. a draft must be started
+        first), so no click is ever silent."""
+        for btn in self._action_buttons.values():
+            btn.config(state="normal")
 
     def _campaign_fields(self, initial=None):
         lists = svc.list_contact_lists(self.app.conn, self.app.user["id"])

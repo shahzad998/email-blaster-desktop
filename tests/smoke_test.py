@@ -1143,6 +1143,21 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertEqual(slot, "2026-12-02 12:00:00")
 
     # -- lifecycle ------------------------------------------------------------
+    def test_pause_and_resume_on_draft_say_why(self):
+        # The dead-tap bug: Pause was greyed out on a draft, so tapping
+        # did nothing at all. Buttons now stay clickable and the service
+        # must say exactly why the action is not possible yet.
+        self._smtp("S1", "server1@example.com")
+        lid = self._list_with_contacts(emails=("a@example.com",))
+        cid = self._campaign(lid)
+        ok, msg = svc.pause_campaign(self.conn, self.uid, cid)
+        self.assertFalse(ok)
+        self.assertIn("DRAFT", msg)
+        self.assertIn("Start", msg)
+        ok, msg = svc.resume_campaign(self.conn, self.uid, cid)
+        self.assertFalse(ok)
+        self.assertIn("DRAFT", msg)
+
     def test_pause_then_resume_sends_rest(self):
         self._smtp("S1", "server1@example.com")
         lid = self._list_with_contacts(emails=("a@example.com", "b@example.com", "c@example.com"))
