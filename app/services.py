@@ -508,10 +508,55 @@ def duplicate_template(conn, user_id, template_id):
 
 
 def delete_template(conn, user_id, template_id):
+    conn.execute("DELETE FROM campaign_templates WHERE template_id=?",
+                 (template_id,))
     cur = conn.execute("DELETE FROM email_templates WHERE id=? AND user_id=?",
                        (template_id, user_id))
     conn.commit()
     return cur.rowcount > 0
+
+
+def campaign_template_pool(conn, campaign_id):
+    """Templates attached to a campaign for rotation, in attach order.
+    The JOIN drops templates deleted since they were attached."""
+    return _rows(conn,
+                 "SELECT t.* FROM email_templates t"
+                 " JOIN campaign_templates ct ON ct.template_id=t.id"
+                 " WHERE ct.campaign_id=? ORDER BY t.id", (campaign_id,))
+
+
+def list_campaign_templates(conn, user_id, campaign_id):
+    if not get_campaign(conn, user_id, campaign_id):
+        return []
+    return campaign_template_pool(conn, campaign_id)
+
+
+def set_campaign_templates(conn, user_id, campaign_id, template_ids):
+    """Replace a campaign's rotation pool. Draft/paused only (same rule
+    as editing the campaign); every template must belong to the user.
+    An empty pool means the campaign uses its own body."""
+    camp = get_campaign(conn, user_id, campaign_id)
+    if not camp:
+        return False, "Campaign not found."
+    if camp["status"] not in ("draft", "paused"):
+        return False, "Templates can only be changed while the campaign is a draft or paused."
+    unique = []
+    for tid in (template_ids or []):
+        tid = int(tid)
+        if tid not in unique:
+            unique.append(tid)
+    for tid in unique:
+        if not _row(conn, "SELECT * FROM email_templates WHERE id=? AND user_id=?",
+                    (tid, user_id)):
+            return False, "One of the selected templates was not found."
+    conn.execute("DELETE FROM campaign_templates WHERE campaign_id=?", (campaign_id,))
+    for tid in unique:
+        conn.execute("INSERT INTO campaign_templates (campaign_id, template_id)"
+                     " VALUES (?,?)", (campaign_id, tid))
+    conn.commit()
+    if not unique:
+        return True, "Template rotation off — the campaign will use its own body."
+    return True, f"{len(unique)} template(s) will rotate randomly for this campaign."
 
 
 # ---------------------------------------------------------------- campaigns
@@ -740,6 +785,7 @@ def delete_campaign(conn, user_id, campaign_id):
                        " an email. Pause/stop it and try again after the"
                        " in-flight send finishes.")
     conn.execute("DELETE FROM attachments WHERE campaign_id=?", (campaign_id,))
+    conn.execute("DELETE FROM campaign_templates WHERE campaign_id=?", (campaign_id,))
     conn.execute("DELETE FROM email_jobs WHERE campaign_id=?", (campaign_id,))
     conn.execute("DELETE FROM campaign_recipients WHERE campaign_id=?", (campaign_id,))
     conn.commit()

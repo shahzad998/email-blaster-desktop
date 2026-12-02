@@ -479,6 +479,10 @@ New accounts no longer sign straight in: a self-registered account is created `p
 
 Building a onefile .exe unpacks the app to a temp dir that is deleted on exit — with the old paths the database would have been created in that temp dir, so every launch would start empty. `config.py` now uses the .exe's own folder as the base dir when frozen (`sys.frozen`), so `email_blaster.db`, `settings.json`, the login session, the SMTP key and attachments all live next to the .exe. The README now has the build commands (`--onefile --windowed --name EmailBlaster --collect-data tzdata`). Tests: 106 (new FrozenPathsTest proves the frozen base dir in a subprocess).
 
+### Fix 2026-12-02 — Template rotation (random)
+
+Campaigns can now rotate randomly through templates, the same way the SMTP pool rotates servers: open a campaign's workspace and use the new **Rotate templates…** button to tick any of your templates (5, for example) — every mail sent then randomly uses one of them, subject and body both, personalised per recipient as usual. No templates ticked means the campaign uses its own body, exactly as before; a recipient's own override still wins over the template. The pool can only be changed while the campaign is a draft or paused, and deleting a template or a campaign clears it from the pool. The workspace detail line shows the rotating templates. Tests: 112 (new TemplateRotationTest + CampaignTemplateRotationUiTest).
+
 ### Merge 2026-12-02 — Shahzad's login window redesign
 
 Shahzad's own commit `a0a49d4c` ("Refactor login window layout and enhance styling") merged in: fullscreen login window (Escape exits), decorative light-blue canvas background, brand header, centred white card with Sign in / Create account toggle. Note: his push dropped the Dashboard Quick Actions row (New Campaign / Import Contacts / Create Template / Add SMTP Server) — not mentioned in his commit message, and the buttons have no replacement, so they were kept; if the removal was deliberate, say so and they will go.

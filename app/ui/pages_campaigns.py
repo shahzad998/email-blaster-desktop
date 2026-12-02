@@ -17,6 +17,7 @@ ACTION_STYLES = {
     "Retry Failed": "ActionOrange.TButton", "Restart as Draft": "ActionGray.TButton",
     "Recipients": "ActionBlue.TButton", "Attachments": "ActionTeal.TButton",
     "Save as Template": "ActionPurple.TButton", "Delete": "ActionRed.TButton",
+    "Rotate templates…": "ActionBlue.TButton",
     "Select All": "ActionGray.TButton", "Delete selected": "ActionRed.TButton",
 }
 
@@ -302,6 +303,7 @@ class CampaignsPage(ttk.Frame):
                         ("Retry Failed", self.do_retry), ("Restart as Draft", self.do_restart)]),
                 (btns2, [("Recipients", self.show_recipients), ("Attachments", self.manage_attachments),
                          ("Save as Template", self.save_as_template),
+                         ("Rotate templates…", self.manage_templates),
                          ("Delete", self.delete_campaign),
                          ("Select All", self.select_all_campaigns),
                          ("Delete selected", self.delete_selected)])):
@@ -427,6 +429,9 @@ class CampaignsPage(ttk.Frame):
         smtp_text = (f"Preferred SMTP: {preview['smtp_label']}"
                      if preview and preview.get("smtp_label")
                      else f"Automatic (active SMTP pool — {preview['smtp_server_count'] if preview else 0} server(s))")
+        pool = svc.list_campaign_templates(self.app.conn, self.app.user["id"], c["id"])
+        tpl_text = (f"Templates rotating randomly: {', '.join(t['name'] for t in pool)}"
+                    if pool else "Templates: campaign body only (no rotation)")
         # The mail goes out from the SMTP server's own identity — the
         # campaign no longer asks for a sender email at all.
         if c.get("sender_email"):
@@ -445,6 +450,7 @@ class CampaignsPage(ttk.Frame):
                  f"SMTP: {smtp_text}\n"
                  f"List: {lists.get(c['contact_list_id'], '—')}   "
                  f"Interval: {c['send_interval_seconds']}s   Batch: {c['batch_size']}\n"
+                 f"{tpl_text}\n"
                  f"Recipients by status: {stats['recipients_by_status'] or 'none yet (created on Start)'}\n"
                  f"Sent {c['sent_count']}  Failed {c['failed_count']}  "
                  f"Delivered {c['delivered_count']}  Bounced {c['bounced_count']}  "
@@ -652,6 +658,50 @@ class CampaignsPage(ttk.Frame):
                                          name.strip(), c["subject"], c["html_body"],
                                          c.get("plain_text_body"))
         (info if ok else error)(self, msg)
+
+    def manage_templates(self):
+        """Attach templates to a campaign for random rotation at send
+        time. Draft/paused only; an empty selection means the campaign
+        uses its own body."""
+        c = self._campaign()
+        if not c:
+            return
+        if c["status"] not in ("draft", "paused"):
+            error(self, "Templates can only be changed while the campaign is a draft or paused.")
+            return
+        templates = svc.list_templates(self.app.conn, self.app.user["id"])
+        if not templates:
+            info(self, "No templates yet — create one from the Templates page first.")
+            return
+        current = {t["id"] for t in svc.list_campaign_templates(
+            self.app.conn, self.app.user["id"], c["id"])}
+        win = tk.Toplevel(self)
+        win.title(f"Rotate templates — {c['name']}")
+        ttk.Label(win, text="Tick the templates to rotate randomly at send time.\nEmpty selection = the campaign uses its own body.",
+                  justify="left").pack(anchor="w", padx=12, pady=(12, 6))
+        lb = tk.Listbox(win, selectmode="extended", width=60,
+                        height=min(12, max(4, len(templates))))
+        lb.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        for i, t in enumerate(templates):
+            lb.insert("end", f"{t['name']}  —  {t.get('subject') or ''}")
+            if t["id"] in current:
+                lb.selection_set(i)
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=12, pady=(0, 12))
+
+        def save():
+            chosen = [templates[i]["id"] for i in lb.curselection()]
+            ok, msg = svc.set_campaign_templates(
+                self.app.conn, self.app.user["id"], c["id"], chosen)
+            (info if ok else error)(self, msg)
+            if ok:
+                win.destroy()
+                self.refresh()
+
+        ttk.Button(btns, text="Save", style="Accent.TButton",
+                   command=save).pack(side="right", padx=2)
+        ttk.Button(btns, text="Cancel",
+                   command=win.destroy).pack(side="right", padx=2)
 
     def _lifecycle(self, fn, label):
         c = self._campaign()

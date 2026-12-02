@@ -2451,5 +2451,194 @@ class FrozenPathsTest(unittest.TestCase):
         self.assertEqual(lines[2], "/tmp/fakebin/settings.json")
 
 
+class TemplateRotationTest(unittest.TestCase):
+    """A campaign with templates attached rotates randomly through them
+    at send time, like the SMTP pool rotates servers."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _template(self, name, subject, body):
+        ok, msg, tid = svc.create_template(self.conn, self.uid, name, subject, body)
+        self.assertTrue(ok, msg)
+        return tid
+
+    def _setup_campaign(self, emails, batch_size):
+        ok, msg, _sid = svc.create_smtp_server(self.conn, self.user, {
+            "label": "S1", "host": "smtp.example.com", "port": 587,
+            "encryption": "tls", "username": "u", "password": "p",
+            "from_email": "sender@example.com", "from_name": "S"})
+        self.assertTrue(ok, msg)
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "Launch list")
+        self.assertTrue(ok)
+        for email in emails:
+            ok, _, cid = svc.create_contact(self.conn, self.uid, email, "First", "Last")
+            self.assertTrue(ok)
+            svc.add_members(self.conn, self.uid, lid, [cid])
+        ok, msg, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi", "sender_name": "Brand",
+            "html_body": "<p>Hello</p>", "contact_list_id": lid,
+            "batch_size": batch_size, "send_interval_seconds": 30})
+        self.assertTrue(ok, msg)
+        return cid
+
+    def _send(self, cid):
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        worker = QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+        worker.run_once()
+
+    def _subjects(self):
+        return [m["Subject"] for m in FakeSMTP.sent]
+
+    def _html_bodies(self):
+        return [m.get_body(("html",)).get_content().strip() for m in FakeSMTP.sent]
+
+    def test_templates_rotate_randomly(self):
+        t1 = self._template("Offer A", "Offer A", "<p>A {{first_name}}</p>")
+        t2 = self._template("Offer B", "Offer B", "<p>B {{first_name}}</p>")
+        cid = self._setup_campaign(
+            ("a@example.com", "b@example.com", "c@example.com", "d@example.com"),
+            batch_size=4)
+        ok, msg = svc.set_campaign_templates(self.conn, self.uid, cid, [t1, t2])
+        self.assertTrue(ok, msg)
+        pool = svc.list_campaign_templates(self.conn, self.uid, cid)
+        self.assertEqual([t["id"] for t in pool], [t1, t2])
+        picks = [pool[0], pool[1], pool[0], pool[1]]
+        with mock.patch("app.queue_worker.random.choice", side_effect=picks):
+            self._send(cid)
+        self.assertEqual(len(FakeSMTP.sent), 4)
+        self.assertEqual(self._subjects(),
+                         ["Offer A", "Offer B", "Offer A", "Offer B"])
+        # The template body is personalised per recipient, like the
+        # campaign body would be.
+        self.assertEqual(self._html_bodies(),
+                         ["<p>A First</p>", "<p>B First</p>",
+                          "<p>A First</p>", "<p>B First</p>"])
+
+    def test_no_pool_uses_campaign_body(self):
+        cid = self._setup_campaign(("a@example.com",), batch_size=1)
+        self._send(cid)
+        self.assertEqual(self._subjects(), ["Hi"])
+        self.assertIn("Hello", self._html_bodies()[0])
+
+    def test_recipient_override_wins_over_template(self):
+        t1 = self._template("Offer A", "Offer A", "<p>A {{first_name}}</p>")
+        cid = self._setup_campaign(("a@example.com", "b@example.com"), batch_size=2)
+        ok, msg = svc.set_campaign_templates(self.conn, self.uid, cid, [t1])
+        self.assertTrue(ok, msg)
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.conn.execute(
+            "UPDATE campaign_recipients SET html_body_override='<p>Custom</p>'"
+            " WHERE campaign_id=? AND email_snapshot='a@example.com'", (cid,))
+        self.conn.commit()
+        worker = QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+        worker.run_once()
+        self.assertEqual(self._subjects(), ["Offer A", "Offer A"])
+        bodies = self._html_bodies()
+        self.assertIn("Custom", bodies[0])
+        self.assertIn("A First", bodies[1])
+
+    def test_set_pool_validates(self):
+        t1 = self._template("Offer A", "Offer A", "<p>A</p>")
+        ok, _, other = auth.create_user_by_admin(
+            self.conn, self.uid, "Other", "other@example.com", "password123")
+        self.assertTrue(ok)
+        ok, _, foreign = svc.create_template(self.conn, other["id"], "Foreign", "F", "<p>F</p>")
+        self.assertTrue(ok)
+        cid = self._setup_campaign(("a@example.com",), batch_size=1)
+        ok, msg = svc.set_campaign_templates(self.conn, self.uid, cid, [foreign])
+        self.assertFalse(ok)
+        self.assertIn("not found", msg)
+        ok, msg = svc.set_campaign_templates(self.conn, self.uid, cid, [t1, t1])
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(svc.list_campaign_templates(self.conn, self.uid, cid)), 1)
+        # A running campaign's pool is locked, like editing the campaign.
+        self._send(cid)
+        ok, msg = svc.set_campaign_templates(self.conn, self.uid, cid, [])
+        self.assertFalse(ok)
+        self.assertIn("draft or paused", msg)
+
+    def test_delete_template_and_campaign_clean_the_pool(self):
+        t1 = self._template("Offer A", "Offer A", "<p>A</p>")
+        t2 = self._template("Offer B", "Offer B", "<p>B</p>")
+        cid = self._setup_campaign(("a@example.com",), batch_size=1)
+        svc.set_campaign_templates(self.conn, self.uid, cid, [t1, t2])
+        self.assertTrue(svc.delete_template(self.conn, self.uid, t1))
+        self.assertEqual([t["id"] for t in svc.list_campaign_templates(self.conn, self.uid, cid)],
+                         [t2])
+        ok, msg = svc.delete_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM campaign_templates").fetchone()[0], 0)
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class CampaignTemplateRotationUiTest(unittest.TestCase):
+    """The workspace shows the rotation pool, and the button exists."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+        self.root = tk.Tk()
+        self.root.geometry("1240x800")
+        fake_app = types.SimpleNamespace(conn=self.conn, user=self.user,
+                                         pal=palette("light"),
+                                         current="campaigns")
+        self.page = pages_campaigns.CampaignsPage(self.root, fake_app)
+        self.page.pack(fill="both", expand=True)
+        self.root.update_idletasks()
+        self.root.update()
+
+    def tearDown(self):
+        self.root.destroy()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_workspace_shows_rotation_pool(self):
+        ok, _, t1 = svc.create_template(self.conn, self.uid, "Offer A", "A", "<p>A</p>")
+        self.assertTrue(ok)
+        ok, _, t2 = svc.create_template(self.conn, self.uid, "Offer B", "B", "<p>B</p>")
+        self.assertTrue(ok)
+        ok, msg, _sid = svc.create_smtp_server(self.conn, self.user, {
+            "label": "S1", "host": "smtp.example.com", "port": 587,
+            "encryption": "tls", "username": "u", "password": "p",
+            "from_email": "sender@example.com", "from_name": "S"})
+        self.assertTrue(ok, msg)
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "L")
+        ok, msg, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi", "sender_name": "Brand",
+            "html_body": "<p>Hello</p>", "contact_list_id": lid,
+            "batch_size": 1, "send_interval_seconds": 30})
+        self.assertTrue(ok, msg)
+        self.assertIn("Rotate templates…", self.page._action_buttons)
+        ok, msg = svc.set_campaign_templates(self.conn, self.uid, cid, [t1, t2])
+        self.assertTrue(ok, msg)
+        self.page.selected_id = cid
+        self.page.refresh()
+        self.root.update_idletasks()
+        self.root.update()
+        detail = self.page.detail.cget("text")
+        self.assertIn("rotating randomly", detail)
+        self.assertIn("Offer A", detail)
+        self.assertIn("Offer B", detail)
+
+
 if __name__ == "__main__":
     unittest.main()

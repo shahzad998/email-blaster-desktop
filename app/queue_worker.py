@@ -16,6 +16,7 @@ Each loop:
 """
 from __future__ import annotations
 
+import random
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -23,7 +24,8 @@ from datetime import datetime, timedelta, timezone
 from .config import load_settings
 from .personalization import render, variables_for_contact
 from .services import (_active_server_ids, _reschedule_pending,
-                       attachment_file_path, refresh_campaign_counts)
+                       attachment_file_path, campaign_template_pool,
+                       refresh_campaign_counts)
 from .smtp_sender import SmtpPool
 
 
@@ -178,6 +180,10 @@ class QueueWorker(threading.Thread):
         if camp is None:
             return {"processed": 0, "sent": 0, "failed": 0}
         camp = dict(camp)
+        # Template rotation pool for this campaign (empty = campaign's
+        # own body). Loaded once per pass; a pool change applies to the
+        # next pass, and each mail picks its template at send time.
+        templates = campaign_template_pool(conn, campaign_id)
         # Web QueueService: batch = campaign batch_size (1-200) * active
         # server count — NOT the global queue_batch_size. The global
         # batch_size is only the cron worker's own override default.
@@ -265,18 +271,23 @@ class QueueWorker(threading.Thread):
                 "email": recip["email_snapshot"],
                 "custom_data_snapshot": recip.get("custom_data_snapshot"),
             })
+            # Template rotation: if the campaign has templates attached,
+            # each mail randomly uses one of them instead of the campaign's
+            # own body — like the SMTP pool rotates servers. A recipient's
+            # own override still wins over the template, per field.
+            tpl = random.choice(templates) if templates else None
             # Web uses ?? / explicit null checks for overrides: an empty
             # plain-text override suppresses the campaign body; desktop
             # used `or`, which re-applied it.
             subject = render(recip["subject_override"]
                              if recip.get("subject_override") is not None
-                             else camp["subject"], variables)
+                             else (tpl["subject"] if tpl else camp["subject"]), variables)
             html = render(recip["html_body_override"]
                           if recip.get("html_body_override") is not None
-                          else camp["html_body"], variables)
+                          else (tpl["html_body"] if tpl else camp["html_body"]), variables)
             plain = render(recip["plain_text_body_override"]
                            if recip.get("plain_text_body_override") is not None
-                           else camp.get("plain_text_body"), variables)
+                           else (tpl["plain_text_body"] if tpl else camp.get("plain_text_body")), variables)
             # The job's assigned SMTP server (round-robin at start time) is
             # tried first for this send, like the web pool's preferred server.
             job_pool = self.smtp_factory(

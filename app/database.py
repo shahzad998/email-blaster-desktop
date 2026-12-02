@@ -160,6 +160,12 @@ CREATE TABLE IF NOT EXISTS email_templates (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS campaign_templates (
+  campaign_id INTEGER NOT NULL,
+  template_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (campaign_id, template_id)
+);
 CREATE TABLE IF NOT EXISTS smtp_servers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   owner_user_id INTEGER,
@@ -234,7 +240,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 
 TABLES = [
     "users", "user_sessions", "audit_logs", "campaigns", "campaign_recipients",
-    "campaign_smtp_pacing", "contacts", "contact_lists",
+    "campaign_templates", "campaign_smtp_pacing", "contacts", "contact_lists",
     "contact_list_members", "email_events", "email_jobs",
     "email_templates", "smtp_servers", "smtp_server_backups",
     "unsubscribe_list", "attachments", "app_settings",
