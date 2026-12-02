@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import filedialog, ttk
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .. import auth, services as svc
 from ..config import load_settings, save_settings
@@ -463,10 +464,9 @@ class SettingsPage(ttk.Frame):
         tz = self.tz_var.get().strip()
         if tz:
             try:
-                from zoneinfo import ZoneInfo
                 ZoneInfo(tz)
                 cfg["timezone"] = tz
-            except Exception:
+            except (ZoneInfoNotFoundError, ValueError):
                 error(self, f"Unknown timezone: {tz}. Use an IANA name such as Asia/Karachi.")
                 return
         save_settings(cfg)

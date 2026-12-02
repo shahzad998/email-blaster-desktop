@@ -1,6 +1,6 @@
 """MailerPro Desktop — exact desktop port of the web Email Blaster (MailerPro).
 
-Run:  python main.py        (Python 3.10+, no pip packages needed)
+Run:  python main.py        (Python 3.10+, install requirements.txt first)
 """
 import os
 import sys

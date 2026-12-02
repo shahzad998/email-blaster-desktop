@@ -2,8 +2,8 @@
 
 Exact Python desktop port of the web **Email Blaster (MailerPro / MailX)** app —
 PHP 8 + MySQL web app (`email-blaster-web/`, read-only source) rebuilt with
-**only the Python standard library** (tkinter, sqlite3, smtplib, csv,
-threading, hashlib). No pip packages at all.
+the Python standard library (tkinter, sqlite3, smtplib, csv, threading,
+hashlib) plus `tzdata` for IANA timezone support on Windows.
 
 > `public/callx-widget/` from the web zip is **not** part of Email Blaster —
 > it is an unrelated softphone widget bundled in the same zip, and it was
@@ -11,10 +11,11 @@ threading, hashlib). No pip packages at all.
 
 ## Run on Windows
 
-Requirements: **Python 3.10+** (Shahzad already has Python). No installs needed.
+Requirements: **Python 3.10+** and `tzdata`.
 
 ```bat
 cd email-blaster-desktop
+python -m pip install -r requirements.txt
 python main.py
 ```
 
