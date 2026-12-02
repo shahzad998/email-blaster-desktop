@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 
 APP_NAME = "MailerPro"
 APP_VERSION = "1.0.0"
@@ -29,7 +30,14 @@ DEFAULTS = {
     "attachment_max_total_bytes": 7 * 1024 * 1024,
 }
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if getattr(sys, "frozen", False):
+    # PyInstaller onefile build: __file__ points inside the temp unpack
+    # dir (deleted when the app exits), so the database, settings,
+    # session, SMTP key and attachments must live next to the .exe
+    # instead — otherwise every launch would start with an empty DB.
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 DB_PATH = os.path.join(BASE_DIR, "email_blaster.db")
 # Login session (24 h): a random token whose hash lives in the DB

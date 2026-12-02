@@ -24,6 +24,22 @@ Register the first account — it becomes **admin** automatically (same rule as
 the web app). After that, registration is closed unless an admin enables it
 in Settings; admins create further users from the **Users** page.
 
+## Build a Windows .exe (PyInstaller)
+
+```bat
+cd email-blaster-desktop
+python -m pip install -r requirements.txt
+python -m pip install pyinstaller
+python -m pyinstaller --onefile --windowed --name EmailBlaster --collect-data tzdata main.py
+```
+
+The exe lands in `dist\EmailBlaster.exe`. Keep it in the project folder (or
+move `email_blaster.db` with it) — the database, settings and login session
+live next to the exe. `--collect-data tzdata` bundles the timezone database
+Windows needs for IANA names such as Asia/Karachi. `--windowed` hides the
+console window; drop it for one build if the app ever fails to start and
+you need to see the error. First build takes a couple of minutes.
+
 ## Run the tests (no GUI needed)
 
 ```bat
@@ -450,6 +466,10 @@ Shahzad's own commit `0ce88c8c` ("Enhance UI styling and layout for settings and
 ### Fix 2026-12-02 — Admin approval for new accounts
 
 New accounts no longer sign straight in: a self-registered account is created `pending` and cannot log in ("Your account is pending admin approval") until an admin approves it from the Users page (new green Approve button; approving a non-pending account is refused with the reason). The first account is still admin and active, so there is always someone who can approve, and accounts an admin creates directly from the Users page are active immediately. Self-registration still needs the "Allow registration" setting on; the login window tells a pending user to wait instead of signing them in. Old databases are migrated on launch: `init_db` rebuilds the users table once to add `pending` to the status check, keeping every row. Tests: 105 (new UserApprovalTest + UsersPageApproveTest, incl. the old-database migration).
+
+### Fix 2026-12-02 — .exe-ready paths (PyInstaller)
+
+Building a onefile .exe unpacks the app to a temp dir that is deleted on exit — with the old paths the database would have been created in that temp dir, so every launch would start empty. `config.py` now uses the .exe's own folder as the base dir when frozen (`sys.frozen`), so `email_blaster.db`, `settings.json`, the login session, the SMTP key and attachments all live next to the .exe. The README now has the build commands (`--onefile --windowed --name EmailBlaster --collect-data tzdata`). Tests: 106 (new FrozenPathsTest proves the frozen base dir in a subprocess).
 
 ### Merge 2026-12-02 — Shahzad's login window redesign
 

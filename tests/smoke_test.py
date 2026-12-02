@@ -9,6 +9,7 @@ campaign + recipients + queue worker against a mocked smtplib.SMTP
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import tkinter as tk
@@ -2422,6 +2423,32 @@ class UsersPageApproveTest(unittest.TestCase):
         self.page.tree.selection_set(item)
         self.page.approve_user()
         self.assertTrue(any("active" in m for m in self.calls["error"]))
+
+
+class FrozenPathsTest(unittest.TestCase):
+    """A PyInstaller onefile build unpacks to a temp dir that is deleted
+    on exit, so the DB, settings and session must live next to the .exe
+    instead — otherwise every launch would start with an empty DB."""
+
+    def test_frozen_exe_uses_exe_folder_as_base_dir(self):
+        import textwrap
+        code = textwrap.dedent("""\
+            import sys
+            sys.frozen = True
+            sys.executable = "/tmp/fakebin/EmailBlaster"
+            from app import config
+            print(config.BASE_DIR)
+            print(config.DB_PATH)
+            print(config.SETTINGS_PATH)
+            """)
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out = subprocess.run([sys.executable, "-c", code], cwd=root,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.strip().splitlines()
+        self.assertEqual(lines[0], "/tmp/fakebin")
+        self.assertEqual(lines[1], "/tmp/fakebin/email_blaster.db")
+        self.assertEqual(lines[2], "/tmp/fakebin/settings.json")
 
 
 if __name__ == "__main__":
