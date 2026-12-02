@@ -190,16 +190,44 @@ class CampaignsPage(ttk.Frame):
         # 1 px (see make_tree); visually it still sits below the table.
         det = ttk.LabelFrame(self, text="Campaign workspace", padding=10)
         det.pack(side="bottom", fill="x", pady=8)
+        # Sending progress — web progressPanelHtml: "Sending Progress"
+        # + status badge, full-width bar, Total / Submitted / Failed /
+        # Pending tiles, polled every 4 s. It sits at the TOP of the
+        # workspace so it is the first thing seen when a campaign
+        # starts; a draft shows "Not started yet" here instead.
+        prog = ttk.Frame(det)
+        prog.pack(fill="x", pady=(0, 8))
+        title_row = ttk.Frame(prog)
+        title_row.pack(fill="x")
+        ttk.Label(title_row, text="Sending Progress",
+                  font=("Segoe UI", 12, "bold")).pack(side="left")
+        self.progress_status = ttk.Label(title_row, text="",
+                                         font=("Segoe UI", 10, "bold"))
+        self.progress_status.pack(side="right")
+        self.progress_bar = ttk.Progressbar(prog, orient="horizontal",
+                                            mode="determinate")
+        self.progress_bar.pack(fill="x", pady=(6, 8))
+        tiles = ttk.Frame(prog)
+        tiles.pack(fill="x")
+        self.tile_values = {}
+        for i, (key, label) in enumerate([("total", "Total"), ("submitted", "Submitted"),
+                                          ("failed", "Failed"), ("pending", "Pending")]):
+            cell = tk.Frame(tiles, bg=self.app.pal["panel"],
+                            highlightbackground=self.app.pal["border"],
+                            highlightthickness=1, padx=12, pady=8)
+            cell.grid(row=0, column=i, padx=(0 if i == 0 else 8, 0), sticky="nsew")
+            tiles.columnconfigure(i, weight=1)
+            tk.Label(cell, text=label, bg=self.app.pal["panel"],
+                     fg=self.app.pal["text2"], font=("Segoe UI", 9)).pack(anchor="w")
+            val = tk.Label(cell, text="0", bg=self.app.pal["panel"],
+                           fg=self.app.pal["text"], font=("Segoe UI", 16, "bold"))
+            val.pack(anchor="w")
+            self.tile_values[key] = val
+        self.progress_label = ttk.Label(prog, text="", wraplength=800, justify="left")
+        self.progress_label.pack(anchor="w", pady=(8, 0))
         self.detail = ttk.Label(det, text="Select a campaign to see its workspace, recipients and lifecycle controls.",
                                 wraplength=800, justify="left")
         self.detail.pack(anchor="w")
-        # Sending progress (web: progress panel, polled every 4 s).
-        prog = ttk.Frame(det)
-        prog.pack(fill="x", pady=(8, 0))
-        self.progress_label = ttk.Label(prog, text="", wraplength=800, justify="left")
-        self.progress_label.pack(anchor="w")
-        self.progress_bar = ttk.Progressbar(prog, orient="horizontal", mode="determinate", length=400)
-        self.progress_bar.pack(fill="x", pady=(4, 0))
         # Prominent Start button (web: gradient green "Start Campaign",
         # the ONLY lifecycle button shown for a draft). It lives on its
         # own row so it can never be missed among the small buttons.
@@ -300,8 +328,11 @@ class CampaignsPage(ttk.Frame):
         c = self._campaign() if self.selected_id else None
         if not c:
             self.detail.config(text="Select a campaign to see its workspace, recipients and lifecycle controls.")
+            self.progress_status.config(text="")
             self.progress_label.config(text="")
             self.progress_bar.config(value=0)
+            for val in self.tile_values.values():
+                val.config(text="0")
             self.start_btn.pack_forget()
             self._update_buttons(None)
             return
@@ -340,20 +371,21 @@ class CampaignsPage(ttk.Frame):
         jobs = self.app.conn.execute(
             "SELECT COUNT(*) FROM email_jobs WHERE campaign_id=?"
             " AND status IN ('pending','processing')", (c["id"],)).fetchone()[0]
+        self.progress_status.config(text=c["status"].upper())
+        self.progress_bar.config(value=pct)
+        self.tile_values["total"].config(text=str(total))
+        self.tile_values["submitted"].config(text=str(c["submitted_count"] or 0))
+        self.tile_values["failed"].config(text=str(c["failed_count"] or 0))
+        self.tile_values["pending"].config(text=str(jobs))
         if c["status"] in ("queued", "running", "paused"):
             self.progress_label.config(
-                text=f"Sending progress — {c['status'].upper()}  ·  {pct}%  ·  "
-                     f"Total {total}  ·  Submitted {c['submitted_count']}  ·  "
-                     f"Failed {c['failed_count']}  ·  Pending {jobs}")
-            self.progress_bar.config(value=pct)
-        elif total:
+                text=f"{pct}% complete — {done} of {total} processed")
+        elif c["status"] in ("completed", "cancelled", "failed"):
             self.progress_label.config(
-                text=f"Finished — {c['status'].upper()}  ·  Total {total}  ·  "
-                     f"Submitted {c['submitted_count']}  ·  Failed {c['failed_count']}")
-            self.progress_bar.config(value=100)
-        else:
-            self.progress_label.config(text="Not started yet — select Start Campaign below to queue it.")
-            self.progress_bar.config(value=0)
+                text=f"Finished — {pct}% processed ({done} of {total})")
+        else:  # draft
+            self.progress_label.config(
+                text="Not started yet — select Start Campaign below to queue it.")
         if c["status"] == "draft":
             self.start_btn.pack(anchor="w", pady=(10, 0))
         else:

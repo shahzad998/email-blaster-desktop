@@ -24,6 +24,7 @@ from app.personalization import render, variables_for_contact  # noqa: E402
 from app.queue_worker import QueueWorker, reserve_pacing  # noqa: E402
 from app.smtp_sender import SmtpPool  # noqa: E402
 from app.ui import pages_admin  # noqa: E402
+from app.ui import pages_campaigns  # noqa: E402
 from app.ui.theme import palette  # noqa: E402
 
 
@@ -1471,6 +1472,86 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertEqual(len(page2), 1)
         self.assertEqual({c["id"] for c in svc.list_campaigns(self.conn, self.uid)},
                          set(ids))
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class CampaignProgressTest(unittest.TestCase):
+    """Web progress panel parity: when a campaign starts, the workspace
+    shows "Sending Progress" + status at the TOP, a full-width bar and
+    Total / Submitted / Failed / Pending tiles, updating as the worker
+    sends (polled every 4 s). A draft shows "Not started yet"."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+        self.root = tk.Tk()
+        self.root.geometry("1240x800")
+        fake_app = types.SimpleNamespace(conn=self.conn, user=self.user,
+                                         pal=palette("light"),
+                                         current="campaigns")
+        self.page = pages_campaigns.CampaignsPage(self.root, fake_app)
+        self.page.pack(fill="both", expand=True)
+        self.root.update_idletasks()
+        self.root.update()
+
+    def tearDown(self):
+        self.root.destroy()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _setup_campaign(self, emails=("a@example.com", "b@example.com", "c@example.com")):
+        ok, msg, _sid = svc.create_smtp_server(self.conn, self.user, {
+            "label": "S1", "host": "smtp.example.com", "port": 587,
+            "encryption": "tls", "username": "u", "password": "p",
+            "from_email": "sender@example.com", "from_name": "S"})
+        self.assertTrue(ok, msg)
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "Launch list")
+        self.assertTrue(ok)
+        for email in emails:
+            ok, _, cid = svc.create_contact(self.conn, self.uid, email, "First", "Last")
+            self.assertTrue(ok)
+            svc.add_members(self.conn, self.uid, lid, [cid])
+        ok, msg, cid = svc.create_campaign(self.conn, self.uid, {
+            "name": "Launch", "subject": "Hi", "sender_name": "Brand",
+            "html_body": "<p>Hello</p>", "contact_list_id": lid,
+            "batch_size": 1, "send_interval_seconds": 30})
+        self.assertTrue(ok, msg)
+        return cid
+
+    def test_progress_shows_on_top_and_updates_as_mail_is_sent(self):
+        cid = self._setup_campaign()
+        self.page.selected_id = cid
+        self.page.refresh()
+        self.root.update_idletasks()
+        # Draft: no progress yet, but the panel is visible with the hint.
+        self.assertEqual(self.page.progress_status.cget("text"), "DRAFT")
+        self.assertIn("Not started yet", self.page.progress_label.cget("text"))
+        self.assertEqual(float(self.page.progress_bar.cget("value")), 0)
+        self.assertTrue(self.page.progress_bar.winfo_ismapped())
+        self.assertGreater(self.page.progress_bar.winfo_height(), 10)
+        # Start: tiles fill in immediately, bar still 0 (nothing sent).
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.page.refresh()
+        self.root.update_idletasks()
+        self.assertEqual(self.page.progress_status.cget("text"), "QUEUED")
+        self.assertEqual(self.page.tile_values["total"].cget("text"), "3")
+        self.assertEqual(self.page.tile_values["pending"].cget("text"), "3")
+        # Worker sends the first wave (batch 1, 1 server): bar moves.
+        worker = QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+        worker.run_once()
+        self.assertEqual(len(FakeSMTP.sent), 1)
+        self.page.refresh()
+        self.root.update_idletasks()
+        self.assertEqual(self.page.tile_values["submitted"].cget("text"), "1")
+        self.assertEqual(self.page.tile_values["pending"].cget("text"), "2")
+        self.assertGreater(float(self.page.progress_bar.cget("value")), 0)
+        self.assertIn("33%", self.page.progress_label.cget("text"))
 
 
 @unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
