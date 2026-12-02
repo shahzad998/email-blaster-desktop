@@ -8,7 +8,7 @@ from .. import services as svc
 from ..csv_import import analyze_csv, commit_rows
 from ..personalization import render
 from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
-                      selected_ids, warn)
+                      open_rendered_html_preview, selected_ids, warn)
 
 
 class ContactsPage(ttk.Frame):
@@ -507,6 +507,15 @@ class TemplatesPage(ttk.Frame):
         win.title(f"Preview — {t['name']}")
         ttk.Label(win, text=f"Subject: {render(t.get('subject'), sample)}",
                   wraplength=600).pack(padx=12, pady=8, anchor="w")
+        ttk.Label(win, text="Below is the personalised HTML source. For the rendered "
+                            "view (web's iframe Live Preview), use the button below — "
+                            "it opens the HTML in your browser.",
+                  wraplength=600).pack(padx=12, anchor="w")
+        ttk.Button(win, text="Open rendered HTML preview in browser",
+                   style="Accent.TButton",
+                   command=lambda: open_rendered_html_preview(
+                       win, t["name"], render(t.get("html_body"), sample))).pack(
+                           padx=12, pady=(8, 0), anchor="w")
         txt = tk.Text(win, width=80, height=20, wrap="word")
         txt.pack(padx=12, pady=8, fill="both", expand=True)
         txt.insert("1.0", render(t.get("html_body"), sample))

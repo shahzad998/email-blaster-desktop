@@ -1,8 +1,34 @@
 """Shared tkinter helpers: styled widgets, dialogs, treeviews."""
 from __future__ import annotations
 
+import tempfile
 import tkinter as tk
+import uuid
+import webbrowser
+from pathlib import Path
 from tkinter import messagebox, ttk
+
+
+def open_rendered_html_preview(parent, title, html):
+    """Web equivalent of the sandboxed iframe Live Preview (templates.js /
+    campaigns.js set an iframe's srcdoc to the HTML body).
+
+    Tkinter cannot render HTML, and the stdlib has no HTML renderer, so the
+    personalised HTML is written to a temp .html file and opened in the
+    user's default browser, which renders it exactly as an email client
+    would. The file lives in the OS temp dir and is harmless to leave there.
+    """
+    if not (html or "").strip():
+        warn(parent, "Nothing to preview — the HTML body is empty.")
+        return False
+    path = Path(tempfile.gettempdir()) / f"mailerpro-preview-{uuid.uuid4().hex[:12]}.html"
+    try:
+        path.write_text(html, encoding="utf-8")
+        webbrowser.open_new_tab(path.as_uri())
+    except Exception as exc:  # noqa: BLE001 - show the real reason to the user
+        error(parent, f"Could not open the HTML preview in your browser: {exc}")
+        return False
+    return True
 
 
 def style_for(root, pal: dict):

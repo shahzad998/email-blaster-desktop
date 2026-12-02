@@ -7,7 +7,7 @@ from tkinter import filedialog, messagebox, ttk
 from .. import services as svc
 from ..personalization import render
 from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
-                      selected_ids, warn)
+                      open_rendered_html_preview, selected_ids, warn)
 
 
 class DashboardPage(ttk.Frame):
@@ -152,7 +152,8 @@ class CampaignsPage(ttk.Frame):
         self.detail.pack(anchor="w")
         btns = ttk.Frame(det)
         btns.pack(fill="x", pady=(10, 0))
-        for label, fn in [("Edit", self.edit_campaign), ("Test Send", self.test_send),
+        for label, fn in [("Edit", self.edit_campaign), ("Preview HTML", self.preview_html),
+                          ("Test Send", self.test_send),
                           ("Start", self.do_start), ("Pause", self.do_pause),
                           ("Resume", self.do_resume), ("Cancel", self.do_cancel),
                           ("Retry Failed", self.do_retry), ("Restart as Draft", self.do_restart),
@@ -344,6 +345,25 @@ class CampaignsPage(ttk.Frame):
         if not confirm(self, f"Restart '{c['name']}' as a fresh draft? All recipients/jobs are cleared."):
             return
         self._lifecycle(svc.restart_campaign, "restart")
+
+    def preview_html(self):
+        """Web: campaigns.js Preview button — sandboxed iframe with the
+        campaign's HTML body as srcdoc. Desktop opens the personalised
+        HTML rendered in the default browser (see helpers)."""
+        c = self._campaign()
+        if not c:
+            return
+        sample = {"first_name": "Ali", "last_name": "Khan",
+                  "email": "ali@example.com", "var1": "VIP",
+                  "name": "Ali Khan"}
+        recipients = svc.campaign_recipients(self.app.conn, self.app.user["id"], c["id"])
+        if recipients:
+            first = recipients[0]
+            sample = {"first_name": (first.get("name_snapshot") or "Ali").split(" ")[0],
+                      "last_name": " ".join((first.get("name_snapshot") or "Ali Khan").split(" ")[1:]),
+                      "email": first.get("email_snapshot") or "ali@example.com",
+                      "var1": "VIP", "name": first.get("name_snapshot") or "Ali Khan"}
+        open_rendered_html_preview(self, c["name"], render(c.get("html_body"), sample))
 
     def test_send(self):
         c = self._campaign()
