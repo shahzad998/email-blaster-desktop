@@ -8,6 +8,7 @@ campaign + recipients + queue worker against a mocked smtplib.SMTP
 """
 import json
 import os
+import re
 import sys
 import tempfile
 import tkinter as tk
@@ -2244,6 +2245,36 @@ class DashboardFitTest(unittest.TestCase):
         self.root.update()
         self.assertLessEqual(page.winfo_reqheight(), self.root.winfo_height())
         self.assertTrue(all(not b.winfo_ismapped() for b in self._bars(page)))
+
+
+class NoUrduTextTest(unittest.TestCase):
+    """The whole project is English-only: no Urdu script and no Roman
+    Urdu anywhere in the app code or docs — not in notifications,
+    popups, labels or comments."""
+
+    URDU_SCRIPT = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF"
+                             r"\uFB50-\uFDFF\uFE70-\uFEFF\u0900-\u097F]")
+    ROMAN_URDU = ("dabao", "karna ho", "jab start", "chahiye", "pehle",
+                  "dekho", "batao", "karke", "ho gaya", "nahi", "zaroor",
+                  "samajh", "karo", "abhi")
+
+    def test_no_urdu_anywhere_in_project(self):
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent
+        checked = 0
+        for path in list(root.joinpath("app").rglob("*.py")) + [root / "main.py",
+                                                               root / "README.md"]:
+            for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                self.assertIsNone(
+                    self.URDU_SCRIPT.search(line),
+                    f"{path.relative_to(root)}:{i} has Urdu script: {line.strip()}")
+                low = line.lower()
+                for word in self.ROMAN_URDU:
+                    self.assertNotIn(
+                        word, low,
+                        f"{path.relative_to(root)}:{i} has Roman Urdu '{word}': {line.strip()}")
+            checked += 1
+        self.assertGreater(checked, 10)
 
 
 if __name__ == "__main__":

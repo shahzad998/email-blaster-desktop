@@ -576,7 +576,7 @@ class CampaignsPage(ttk.Frame):
         # (Previously a "Start it now?" popup appeared right after
         # creating, which pushed the user to start immediately.)
         info(self, f"Campaign '{data['name']}' created as a draft.\n\n"
-                   "Jab start karna ho to workspace mein ▶ Start Campaign dabao.")
+                   "When you're ready to send it, press ▶ Start Campaign in the workspace.")
 
     def edit_campaign(self):
         c = self._campaign()
