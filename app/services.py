@@ -643,6 +643,16 @@ def list_campaigns_count(conn, user_id):
                         (user_id,)).fetchone()[0]
 
 
+def running_campaign(conn, user_id):
+    """The campaign currently sending (queued/running), if any — for the
+    live 'Now Sending' strip on the Campaigns page. Newest first: the
+    one the user just started."""
+    return _row(conn,
+                "SELECT * FROM campaigns WHERE user_id=?"
+                " AND status IN ('queued','running') ORDER BY id DESC LIMIT 1",
+                (user_id,))
+
+
 def get_campaign(conn, user_id, campaign_id):
     return _row(conn, "SELECT * FROM campaigns WHERE id=? AND user_id=?",
                 (campaign_id, user_id))

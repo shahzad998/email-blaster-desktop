@@ -185,6 +185,31 @@ class CampaignsPage(ttk.Frame):
         self.page_label.pack(side="right", padx=6)
         ttk.Button(top, text="Next ▶", command=self._next_page).pack(side="right", padx=2)
         ttk.Button(top, text="◀ Prev", command=self._prev_page).pack(side="right", padx=2)
+        # Live "Now Sending" strip: stats of the campaign that is
+        # currently sending, shown above the list WITHOUT selecting it
+        # — selected_id and the tree selection are never touched here,
+        # so the user can look at any other campaign while one runs.
+        # Packed before the tree (like every bar/workspace) so the
+        # expanding table cannot collapse it.
+        self._running_id = None
+        self.running_strip = ttk.Frame(self)
+        self.running_strip.pack(fill="x", pady=(0, 8))
+        strip_top = ttk.Frame(self.running_strip)
+        strip_top.pack(fill="x")
+        self.running_name = ttk.Label(strip_top, text="",
+                                      font=("Segoe UI", 11, "bold"))
+        self.running_name.pack(side="left")
+        self.running_status = ttk.Label(strip_top, text="",
+                                        font=("Segoe UI", 10, "bold"))
+        self.running_status.pack(side="left", padx=8)
+        ttk.Button(strip_top, text="Open", command=self._open_running).pack(side="right")
+        self.running_bar = ttk.Progressbar(self.running_strip, orient="horizontal",
+                                           mode="determinate")
+        self.running_bar.pack(fill="x", pady=(4, 2))
+        self.running_stats = ttk.Label(self.running_strip, text="",
+                                       font=("Segoe UI", 9))
+        self.running_stats.pack(anchor="w")
+        self.running_strip.pack_forget()
         # workspace / detail — created and packed BEFORE the tree
         # (side bottom) so the expanding tree cannot collapse it to
         # 1 px (see make_tree); visually it still sits below the table.
@@ -310,8 +335,40 @@ class CampaignsPage(ttk.Frame):
             self.tree.insert("", "end", values=(c["id"], c["name"], c["status"], c["subject"],
                                                 c["sent_count"], c["failed_count"], c["total_recipients"],
                                                 (c["created_at"] or "")[:10]))
+        self._update_running_strip()
         if self.selected_id:
             self._show_detail()
+
+    def _update_running_strip(self):
+        """Live stats of the campaign that is currently sending — shown
+        in the strip above the list WITHOUT selecting it: selected_id
+        and the tree selection are never touched here."""
+        camp = svc.running_campaign(self.app.conn, self.app.user["id"])
+        if not camp:
+            self._running_id = None
+            self.running_strip.pack_forget()
+            return
+        self._running_id = camp["id"]
+        total = int(camp.get("total_recipients") or 0)
+        submitted = int(camp.get("submitted_count") or 0)
+        failed = int(camp.get("failed_count") or 0)
+        pending = max(0, total - submitted - failed)
+        pct = round((submitted + failed) / total * 100) if total else 0
+        self.running_name.config(text=f"▶  Now Sending — {camp['name']}")
+        self.running_status.config(text=camp["status"].upper())
+        self.running_bar.config(value=pct)
+        self.running_stats.config(
+            text=f"{submitted:,} sent · {failed:,} failed · {pending:,} pending · {pct}%")
+        # Re-pack before the tree so the strip always sits above the
+        # list, even after being hidden and shown again.
+        self.running_strip.pack(fill="x", pady=(0, 8), before=self.tree)
+
+    def _open_running(self, _event=None):
+        """Open the currently sending campaign in the workspace — only
+        ever on the user's own click, never automatically."""
+        if self._running_id:
+            self.selected_id = self._running_id
+            self.refresh()
 
     def _on_select(self, _event=None):
         ids = selected_ids(self.tree)

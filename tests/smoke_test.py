@@ -1569,6 +1569,45 @@ class CampaignProgressTest(unittest.TestCase):
         self.assertEqual(len(FakeSMTP.sent), 3)
         self.assertEqual(len(events), 3)
 
+    def test_running_strip_shows_live_stats_without_selecting(self):
+        """The running campaign's stats show in the 'Now Sending' strip
+        above the list — but nothing is auto-selected: selected_id stays
+        None and the tree has no selection."""
+        cid = self._setup_campaign()
+        self.page.refresh()
+        self.root.update_idletasks()
+        self.assertFalse(self.page.running_strip.winfo_ismapped())
+        self.assertIsNone(svc.running_campaign(self.conn, self.uid))
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.assertEqual(svc.running_campaign(self.conn, self.uid)["id"], cid)
+        worker = QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+        worker.run_once()
+        self.page.refresh()
+        self.root.update_idletasks()
+        self.assertTrue(self.page.running_strip.winfo_ismapped())
+        self.assertIsNone(self.page.selected_id)
+        self.assertEqual(self.page.tree.selection(), ())
+        self.assertIn("Launch", self.page.running_name.cget("text"))
+        self.assertEqual(self.page.running_status.cget("text"), "RUNNING")
+        self.assertIn("1 sent", self.page.running_stats.cget("text"))
+        self.assertIn("2 pending", self.page.running_stats.cget("text"))
+        self.assertIn("33%", self.page.running_stats.cget("text"))
+        self.assertGreater(float(self.page.running_bar.cget("value")), 0)
+
+    def test_running_strip_hides_when_nothing_is_sending(self):
+        cid = self._setup_campaign()
+        ok, msg = svc.start_campaign(self.conn, self.uid, cid)
+        self.assertTrue(ok, msg)
+        self.page.refresh()
+        self.root.update_idletasks()
+        self.assertTrue(self.page.running_strip.winfo_ismapped())
+        self.conn.execute("UPDATE campaigns SET status='completed' WHERE id=?", (cid,))
+        self.conn.commit()
+        self.page.refresh()
+        self.root.update_idletasks()
+        self.assertFalse(self.page.running_strip.winfo_ismapped())
+
 
 @unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
 class WorkerEventRefreshTest(unittest.TestCase):
