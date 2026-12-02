@@ -141,7 +141,7 @@ def logout(conn, user_id):
     _audit(conn, user_id, "logout", "user", user_id)
 
 
-# ------------------------------------------------------------------ sessions
+# ================================================================== sessions
 # Desktop equivalent of the web PHP session cookie: after a successful
 # login the app stays signed in for 24 hours, so the login form does
 # not appear on every launch. A random token is created per login;

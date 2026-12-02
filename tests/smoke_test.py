@@ -1195,7 +1195,7 @@ class CampaignRound3Test(unittest.TestCase):
                           " WHERE campaign_id=? AND status='pending'", (cid,))
         self.conn.commit()
 
-    # -- auto-pick ----------------------------------------------------------
+    # == auto-pick ==========================================================
     def test_auto_pick_uses_both_active_servers(self):
         s1 = self._smtp("S1", "server1@example.com")
         s2 = self._smtp("S2", "server2@example.com")
@@ -1219,7 +1219,7 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertEqual({r["smtp_server_id"] for r in rows}, {s1, s2})
         self.assertTrue(all(r["provider_message_id"] for r in rows), rows)
 
-    # -- pacing reserve ------------------------------------------------------
+    # == pacing reserve ======================================================
     def test_pacing_reserve_unit(self):
         from datetime import datetime, timezone
         now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
@@ -1237,7 +1237,7 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(slot, "2026-12-02 12:00:00")
 
-    # -- lifecycle ------------------------------------------------------------
+    # == lifecycle ============================================================
     def test_campaign_create_needs_no_sender_email(self):
         # The campaign form no longer asks for a sender email: the mail
         # always goes out from the SMTP server's own identity.
@@ -1367,7 +1367,7 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertEqual(len(FakeSMTP.sent), 2)
         self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "completed")
 
-    # -- start blocks -----------------------------------------------------------
+    # == start blocks ===========================================================
     def test_start_blocked_no_eligible(self):
         self._smtp("S1", "server1@example.com")
         lid = self._list_with_contacts()
@@ -1379,7 +1379,7 @@ class CampaignRound3Test(unittest.TestCase):
         self.assertIn("No eligible recipients", msg)
         self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "draft")
 
-    # -- test-send / stats -------------------------------------------------------
+    # == test-send / stats =======================================================
     def test_test_send_empty_name_fallback(self):
         captured = {}
 
@@ -1418,7 +1418,7 @@ class CampaignRound3Test(unittest.TestCase):
         summary = svc.dashboard_summary(self.conn, self.uid)
         self.assertEqual(summary["delivery_rate"], 50.0)
 
-    # -- delete / edit / queue / pagination ---------------------------------------
+    # == delete / edit / queue / pagination =======================================
     def test_delete_many_dedupes(self):
         c1 = self._campaign()
         c2 = self._campaign()
@@ -1959,7 +1959,7 @@ class CrudRound4Test(unittest.TestCase):
         self.assertTrue(ok, msg)
         return auth.get_user(self.conn, u["id"])
 
-    # -- SMTP backup edit ---------------------------------------------------
+    # == SMTP backup edit ===================================================
     def test_backup_edit_by_admin_updates_and_keeps_blank_password(self):
         bid = self._submit_backup()
         orig_pw = self.conn.execute(
@@ -2015,7 +2015,7 @@ class CrudRound4Test(unittest.TestCase):
         pool = self.conn.execute("SELECT label FROM smtp_servers").fetchone()
         self.assertEqual(pool[0], "B1", "pool server keeps its own label")
 
-    # -- user edit / delete ---------------------------------------------------
+    # == user edit / delete ===================================================
     def test_user_edit_updates_and_refuses_duplicate_email(self):
         user2 = self._second_user()
         ok, msg = auth.update_user_by_admin(self.conn, self.uid, user2["id"],
@@ -2076,7 +2076,7 @@ class CrudRound4Test(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("own account", msg)
 
-    # -- clear override / remove member --------------------------------------
+    # == clear override / remove member ======================================
     def _paused_campaign_with_recipient(self):
         svc.create_smtp_server(self.conn, self.user, {
             "label": "T", "host": "smtp.example.com", "port": "587",
@@ -2276,6 +2276,26 @@ class NoUrduTextTest(unittest.TestCase):
                         f"{path.relative_to(root)}:{i} has Roman Urdu '{word}': {line.strip()}")
             checked += 1
         self.assertGreater(checked, 10)
+
+
+class NoDoubleDashTest(unittest.TestCase):
+    """No double dash anywhere in the project: not in code, comments,
+    docs or build files. The pattern is built from single dashes so
+    this test itself contains no double dash."""
+
+    def test_no_double_dash_anywhere_in_project(self):
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent
+        double_dash = "-" * 2
+        paths = (list(root.joinpath("app").rglob("*.py"))
+                 + [root / "main.py", root / "README.md",
+                    root / "build-exe.bat", root / "EmailBlaster.spec",
+                    root / "requirements.txt", root / ".gitignore"])
+        for path in paths:
+            for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                self.assertNotIn(
+                    double_dash, line,
+                    f"{path.relative_to(root)}:{i} has a double dash: {line.strip()}")
 
 
 class UserApprovalTest(unittest.TestCase):

@@ -119,7 +119,7 @@ class QueueWorker(threading.Thread):
     def stop(self):
         self.stop_event.set()
 
-    # -- one pass (also used directly by the smoke test) -------------------
+    # == one pass (also used directly by the smoke test) ===================
     def run_once(self) -> dict:
         from .database import connect
         cfg = load_settings()
@@ -160,7 +160,7 @@ class QueueWorker(threading.Thread):
                 pass  # worker must never crash the GUI; errors are per-job
             self.stop_event.wait(self.poll_seconds)
 
-    # -- internals ----------------------------------------------------------
+    # == internals ==========================================================
     def _reclaim_stale(self, conn, cfg) -> int:
         timeout = int(cfg["queue_lock_timeout_seconds"])
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=timeout)).strftime("%Y-%m-%d %H:%M:%S")

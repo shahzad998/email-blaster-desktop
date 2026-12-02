@@ -80,7 +80,7 @@ class SmtpPool:
         self.last_message_id: str | None = None
         self._index = 0
 
-    # -- pool membership (mirrors ProviderSettingsService::activeServerIds) --
+    # == pool membership (mirrors ProviderSettingsService::activeServerIds) ==
     def active_servers(self) -> list[dict]:
         """Web pool resolution: if the user has ANY active own servers, the
         pool is own-only; otherwise the shared/global pool. Within the pool,
@@ -110,7 +110,7 @@ class SmtpPool:
     def active_server_count(self) -> int:
         return len(self.active_servers())
 
-    # -- single-server send -------------------------------------------------
+    # == single-server send =================================================
     def _send_via(self, server: dict, msg: EmailMessage) -> None:
         host, port, enc = server["host"], int(server["port"]), server["encryption"]
         if self.smtp_class is not None:
@@ -239,7 +239,7 @@ class SmtpPool:
             self._record_server_failure(server, error)
             return False, error
 
-    # -- bookkeeping --------------------------------------------------------
+    # == bookkeeping ========================================================
     def _record_success(self, server):
         self.conn.execute(
             "UPDATE smtp_servers SET consecutive_failures=0, total_sent=total_sent+1,"

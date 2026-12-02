@@ -339,7 +339,7 @@ class CampaignsPage(ttk.Frame):
         except Exception:
             pass
 
-    # -- helpers ------------------------------------------------------------
+    # == helpers ============================================================
     def _prev_page(self):
         self.page = max(1, self.page - 1)
         self.refresh()
@@ -581,7 +581,7 @@ class CampaignsPage(ttk.Frame):
                     data["plain_text_body"] = t["plain_text_body"] or ""
         return data
 
-    # -- actions ------------------------------------------------------------
+    # == actions ============================================================
     def new_campaign(self):
         data = self._campaign_fields()
         if not data:

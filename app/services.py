@@ -56,7 +56,7 @@ def _audit(conn, user_id, action, entity_type=None, entity_id=None, meta=None):
          json.dumps(meta) if meta else None))
 
 
-# ---------------------------------------------------------------- dashboard
+# ================================================================ dashboard
 def dashboard_summary(conn, user_id: int) -> dict:
     c = conn.execute(
         "SELECT COUNT(*) total,"
@@ -110,7 +110,7 @@ def analytics_summary(conn, user_id: int) -> dict:
             "per_campaign": per_campaign}
 
 
-# ---------------------------------------------------------------- contacts
+# ================================================================ contacts
 def list_contacts(conn, user_id, search="", status="", limit=500, list_id=None,
                   offset=0):
     """Web: GET /api/contacts/list.php — q/status/list_id filters, 25/page.
@@ -339,7 +339,7 @@ def eligible_for_list(conn, list_id, user_id):
                  (list_id, user_id, user_id))
 
 
-# ------------------------------------------------------------- contact lists
+# ============================================================= contact lists
 def list_contact_lists(conn, user_id):
     return _rows(conn,
                  "SELECT l.*, (SELECT COUNT(*) FROM contact_list_members m"
@@ -438,7 +438,7 @@ def remove_member(conn, user_id, list_id, contact_id):
     return cur.rowcount > 0
 
 
-# ---------------------------------------------------------------- templates
+# ================================================================ templates
 def list_templates(conn, user_id):
     return _rows(conn, "SELECT * FROM email_templates WHERE user_id=?"
                        " ORDER BY updated_at DESC, id DESC", (user_id,))
@@ -559,7 +559,7 @@ def set_campaign_templates(conn, user_id, campaign_id, template_ids):
     return True, f"{len(unique)} template(s) will rotate randomly for this campaign."
 
 
-# ---------------------------------------------------------------- campaigns
+# ================================================================ campaigns
 def _active_server_ids(conn, user_id, preferred_id=None) -> list:
     """ProviderSettingsService::activeServerIds — if the user has ANY
     active own servers, the pool is own-only; otherwise the shared/global
@@ -1251,7 +1251,7 @@ def refresh_campaign_counts(conn, campaign_id):
     conn.commit()
 
 
-# -------------------------------------------------------------- attachments
+# ============================================================== attachments
 def list_attachments(conn, user_id, campaign_id):
     """Web CampaignAttachment::toArray — only id, original_filename,
     mime_type, size_bytes, created_at (no stored filename / path)."""
@@ -1364,7 +1364,7 @@ def delete_attachment(conn, user_id, campaign_id, attachment_id):
     return True
 
 
-# ------------------------------------------------------------- SMTP servers
+# ============================================================= SMTP servers
 def smtp_owner_scope(user: dict):
     """Web SmtpAccessMiddleware / SmtpServerController::ownerScope —
     admin sees the global pool (owner NULL); a user WITH the
@@ -1606,7 +1606,7 @@ def import_smtp_csv(conn, user: dict, path: str):
     return True, f"{len(rows)} server(s) imported.", len(rows)
 
 
-# -------------------------------------------------------------- SMTP backup
+# ============================================================== SMTP backup
 def _public_backup(row: dict) -> dict:
     """SmtpBackupService::list never includes any password material."""
     d = dict(row)
@@ -1849,7 +1849,7 @@ def import_backup_csv(conn, user: dict, path: str, as_contributor: bool = False)
     return True, f"{len(rows)} backup server(s) imported.", len(rows)
 
 
-# ---------------------------------------------------------------- settings
+# ================================================================ settings
 def get_setting(conn, key, default=None):
     row = _row(conn, "SELECT value FROM app_settings WHERE key=?", (key,))
     return row["value"] if row else default

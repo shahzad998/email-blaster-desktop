@@ -61,7 +61,7 @@ class ContactsPage(ttk.Frame):
         self.tree.bind("<Double-1>", lambda _e: self.edit_contact())
         self._preview = None
 
-    # -- list filter / pagination (web: ?list_id / ?list_name, 25/page) --
+    # == list filter / pagination (web: ?list_id / ?list_name, 25/page) ==
     def set_list_filter(self, list_id):
         self.list_filter_id = list_id
         self.page = 1
