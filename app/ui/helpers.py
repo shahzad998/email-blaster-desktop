@@ -112,6 +112,20 @@ def confirm(parent, msg, title="Confirm") -> bool:
     return messagebox.askyesno(title, msg, parent=parent)
 
 
+def _auto_scrollbar(sbar, widget, pack_opts):
+    """Scroll callback that also hides the scrollbar when the widget's
+    content fits, and shows it again when it doesn't. Re-showing packs
+    BEFORE the widget, so the bar can never collapse to 1 px (the
+    packer gives an expand widget packed before it all the space)."""
+    def _on_scroll(first, last):
+        sbar.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            sbar.pack_forget()
+        elif not sbar.winfo_ismapped():
+            sbar.pack(before=widget, **pack_opts)
+    return _on_scroll
+
+
 def make_tree(parent, columns, widths=None):
     """Treeview with vertical + horizontal scrollbars.
 
@@ -120,7 +134,11 @@ def make_tree(parent, columns, widths=None):
     side="bottom") BEFORE make_tree is called — a tree packed with
     expand=True takes all remaining space and anything packed after it
     collapses to 1 px (this hid every Edit/Delete button row and the
-    whole campaign workspace until 2026-12-02)."""
+    whole campaign workspace until 2026-12-02).
+
+    Either scrollbar hides itself when its content fits (no scroll
+    needed) and comes back the moment it overflows — a table that fits
+    on screen shows no scrollbar at all."""
     tree = ttk.Treeview(parent, columns=[c[0] for c in columns],
                         show="headings", selectmode="extended")
     for key, label in columns:
@@ -128,10 +146,12 @@ def make_tree(parent, columns, widths=None):
         tree.column(key, width=(widths or {}).get(key, 140), anchor="w")
     hs = ttk.Scrollbar(parent, orient="horizontal", command=tree.xview)
     hs.pack(side="bottom", fill="x")
-    tree.configure(xscrollcommand=hs.set)
+    tree.configure(xscrollcommand=_auto_scrollbar(
+        hs, tree, {"side": "bottom", "fill": "x"}))
     vs = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
     vs.pack(side="right", fill="y")
-    tree.configure(yscrollcommand=vs.set)
+    tree.configure(yscrollcommand=_auto_scrollbar(
+        vs, tree, {"side": "right", "fill": "y"}))
     tree.pack(side="left", fill="both", expand=True)
     return tree
 
@@ -168,7 +188,8 @@ class FormDialog(tk.Toplevel):
         body.pack(fill="both", expand=True, padx=16, pady=(16, 8))
         canvas = tk.Canvas(body, highlightthickness=0, bg=pal.get("panel", "#fff"))
         scrollbar = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.configure(yscrollcommand=_auto_scrollbar(
+            scrollbar, canvas, {"side": "right", "fill": "y"}))
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         frame = ttk.Frame(canvas)

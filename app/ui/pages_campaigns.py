@@ -14,52 +14,58 @@ CARD_COLORS = ("#e8fbf8", "#fff0f1", "#f2ebff", "#fff2ee")
 
 class DashboardPage(ttk.Frame):
     def __init__(self, parent, app):
-        super().__init__(parent, padding=24)
+        # Compact by design: the whole page must fit one screen
+        # (1240x800 window) with no scroll — header, two card rows,
+        # chart + recent table and Quick Actions all visible at once.
+        super().__init__(parent, padding=16)
         self.app = app
         pal = app.pal
         top = ttk.Frame(self)
-        top.pack(fill="x", pady=(0, 20))
-        ttk.Label(top, text="Dashboard", font=("Segoe UI", 22, "bold")).pack(anchor="w")
-        ttk.Label(top, text="Campaign performance at a glance",
-                  foreground=pal["text2"]).pack(anchor="w", pady=(3, 0))
+        top.pack(fill="x", pady=(0, 12))
+        # The button must be packed BEFORE the labels: labels packed
+        # first take the full width, pushing a side=right button below
+        # them (that bug made the header 43 px taller than needed).
         ttk.Button(top, text="+ New Campaign", style="Accent.TButton",
                    command=lambda: app.show_page("campaigns")).pack(side="right", pady=(5, 0))
+        ttk.Label(top, text="Dashboard", font=("Segoe UI", 20, "bold")).pack(anchor="w")
+        ttk.Label(top, text="Campaign performance at a glance",
+                  foreground=pal["text2"]).pack(anchor="w", pady=(2, 0))
 
         self.cards = ttk.Frame(self)
-        self.cards.pack(fill="x", pady=(0, 18))
+        self.cards.pack(fill="x", pady=(0, 12))
         self.card_labels = {}
         for i, key in enumerate(["total", "running", "completed", "draft"]):
             title = key.replace("_", " ").title()
             card_bg = CARD_COLORS[i]
-            f = tk.Frame(self.cards, bg=card_bg, padx=18, pady=15)
+            f = tk.Frame(self.cards, bg=card_bg, padx=16, pady=10)
             f.grid(row=0, column=i, padx=(0 if i == 0 else 10, 0), sticky="nsew")
             self.cards.columnconfigure(i, weight=1)
             tk.Label(f, text=title, bg=card_bg, fg=pal["text2"],
                      font=("Segoe UI", 9)).pack(anchor="w")
             lab = tk.Label(f, text="0", bg=card_bg, fg=pal["text"],
-                           font=("Segoe UI", 23, "bold"))
-            lab.pack(anchor="w", pady=(6, 0))
+                           font=("Segoe UI", 20, "bold"))
+            lab.pack(anchor="w", pady=(4, 0))
             self.card_labels[key] = lab
         # Web dashboard.php has a SECOND row of 4 cards.
         self.cards2 = ttk.Frame(self)
-        self.cards2.pack(fill="x", pady=(0, 18))
+        self.cards2.pack(fill="x", pady=(0, 12))
         for i, key in enumerate(["total_recipients", "submitted", "failed", "bounced"]):
             title = key.replace("_", " ").title()
             card_bg = CARD_COLORS[i]
-            f = tk.Frame(self.cards2, bg=card_bg, padx=18, pady=15)
+            f = tk.Frame(self.cards2, bg=card_bg, padx=16, pady=10)
             f.grid(row=0, column=i, padx=(0 if i == 0 else 10, 0), sticky="nsew")
             self.cards2.columnconfigure(i, weight=1)
             tk.Label(f, text=title, bg=card_bg, fg=pal["text2"],
                      font=("Segoe UI", 9)).pack(anchor="w")
             lab = tk.Label(f, text="0", bg=card_bg, fg=pal["text"],
-                           font=("Segoe UI", 23, "bold"))
-            lab.pack(anchor="w", pady=(6, 0))
+                           font=("Segoe UI", 20, "bold"))
+            lab.pack(anchor="w", pady=(4, 0))
             self.card_labels[key] = lab
         # Quick Actions BEFORE the expanding lower frame (side
         # bottom) — anything packed after an expand widget collapses
         # to 1 px (see make_tree).
         actions = ttk.Frame(self)
-        actions.pack(side="bottom", fill="x", pady=(16, 0))
+        actions.pack(side="bottom", fill="x", pady=(12, 0))
         # Web dashboard.php Quick Actions: New Campaign / Import Contacts /
         # Create Template / Add SMTP Server (admin only).
         for label, key in [("New Campaign", "campaigns"),
@@ -75,8 +81,10 @@ class DashboardPage(ttk.Frame):
 
         lower = ttk.Frame(self)
         lower.pack(fill="both", expand=True)
-        lower.columnconfigure(0, weight=1)
-        lower.columnconfigure(1, weight=1)
+        # The table gets more width than the chart, so its columns fit
+        # without a horizontal scrollbar.
+        lower.columnconfigure(0, weight=2)
+        lower.columnconfigure(1, weight=3)
         lower.rowconfigure(0, weight=1)
 
         chart_panel = tk.Frame(lower, bg=pal["panel"], highlightbackground=pal["border"],
@@ -86,7 +94,7 @@ class DashboardPage(ttk.Frame):
                  font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=18, pady=(16, 0))
         tk.Label(chart_panel, text="Recipient activity", bg=pal["panel"], fg=pal["muted"],
                  font=("Segoe UI", 9)).pack(anchor="w", padx=18, pady=(2, 0))
-        self.chart = tk.Canvas(chart_panel, bg=pal["panel"], highlightthickness=0, height=230)
+        self.chart = tk.Canvas(chart_panel, bg=pal["panel"], highlightthickness=0, height=150)
         self.chart.pack(fill="both", expand=True, padx=12, pady=(4, 12))
         self.chart.bind("<Configure>", lambda _event: self._draw_chart())
         self.chart_values = {}
@@ -100,8 +108,12 @@ class DashboardPage(ttk.Frame):
             ("name", "Campaign"), ("status", "Status"),
             ("recipients", "Recipients"), ("sent", "Sent"),
             ("failed", "Failed"), ("created", "Created")],
-            {"name": 140, "status": 82, "recipients": 82, "sent": 56,
-             "failed": 56, "created": 110})
+            {"name": 130, "status": 82, "recipients": 82, "sent": 56,
+             "failed": 56, "created": 100})
+        # The recent list shows at most 5 campaigns: asking the tree
+        # for its default 10 rows made the whole page 130 px taller
+        # than the window, for empty space nobody sees.
+        self.tree["height"] = 5
         # Web dashboard recent list links through to the campaign.
         self._recent_ids: list[int] = []
         self.tree.bind("<Double-Button-1>", self._open_campaign)

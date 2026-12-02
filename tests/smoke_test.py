@@ -2164,6 +2164,87 @@ class ModernScrollbarTest(unittest.TestCase):
         vertical = next(b for b in bars if str(b.cget("orient")) == "vertical")
         self.assertGreaterEqual(vertical.winfo_width(), 16)
 
+    def test_scrollbars_hide_when_content_fits(self):
+        """A table that fits on screen shows no scrollbar at all — the
+        bar only appears the moment the content overflows."""
+        from tkinter import ttk
+        frame = tk.Frame(self.root)
+        frame.pack(fill="both", expand=True)
+        tree = self.make_tree(frame, [("id", "ID"), ("name", "Name")],
+                              {"id": 50, "name": 300})
+        tree.insert("", "end", values=(1, "Only row"))
+        self.root.update_idletasks()
+        self.root.update()
+        bars = [w for w in frame.winfo_children()
+                if isinstance(w, ttk.Scrollbar)]
+        self.assertTrue(all(not b.winfo_ismapped() for b in bars))
+        for i in range(30):
+            tree.insert("", "end", values=(i, f"Row {i}"))
+        self.root.update_idletasks()
+        self.root.update()
+        vertical = next(b for b in bars if str(b.cget("orient")) == "vertical")
+        self.assertTrue(vertical.winfo_ismapped())
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
+class DashboardFitTest(unittest.TestCase):
+    """The Dashboard fits one screen (1240x800 window) with no scroll:
+    header, two card rows, chart + recent table and Quick Actions are
+    all visible at once, and the recent table shows no scrollbar."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+        from app.ui.app import App
+        self.root = tk.Tk()
+        self.root.geometry("1240x800")
+        self.app = App(self.root, self.conn, self.user)
+        self.app.worker.stop()
+        self.root.update_idletasks()
+        self.root.update()
+
+    def tearDown(self):
+        try:
+            self.app.worker.stop()
+        except Exception:
+            pass
+        self.root.destroy()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _bars(self, page):
+        from tkinter import ttk
+        return [w for w in page.tree.master.winfo_children()
+                if isinstance(w, ttk.Scrollbar)]
+
+    def test_dashboard_fits_one_screen(self):
+        page = self.app.pages["dashboard"]
+        self.assertLessEqual(page.winfo_reqheight(), self.root.winfo_height())
+
+    def test_recent_table_has_no_scrollbar_when_it_fits(self):
+        page = self.app.pages["dashboard"]
+        page.refresh()
+        self.root.update_idletasks()
+        self.root.update()
+        self.assertTrue(all(not b.winfo_ismapped() for b in self._bars(page)))
+
+    def test_recent_table_still_fits_with_five_campaigns(self):
+        for n in range(5):
+            ok, msg, _ = svc.create_campaign(self.conn, self.uid, {
+                "name": f"C{n}", "subject": "Hi", "sender_name": "Brand",
+                "html_body": "<p>x</p>"})
+            self.assertTrue(ok, msg)
+        page = self.app.pages["dashboard"]
+        page.refresh()
+        self.root.update_idletasks()
+        self.root.update()
+        self.assertLessEqual(page.winfo_reqheight(), self.root.winfo_height())
+        self.assertTrue(all(not b.winfo_ismapped() for b in self._bars(page)))
+
 
 if __name__ == "__main__":
     unittest.main()
