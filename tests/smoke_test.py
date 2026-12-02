@@ -1150,6 +1150,9 @@ class CampaignRound3Test(unittest.TestCase):
         self._smtp("S1", "server1@example.com")
         lid = self._list_with_contacts(emails=("a@example.com",))
         cid = self._campaign(lid)
+        # Creating a campaign must land it in draft — it only starts
+        # when the user presses Start Campaign, never on its own.
+        self.assertEqual(svc.get_campaign(self.conn, self.uid, cid)["status"], "draft")
         ok, msg = svc.pause_campaign(self.conn, self.uid, cid)
         self.assertFalse(ok)
         self.assertIn("DRAFT", msg)

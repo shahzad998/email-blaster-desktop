@@ -446,10 +446,12 @@ class CampaignsPage(ttk.Frame):
             return
         self.selected_id = new_id
         self.refresh()
-        # Web: the workspace always shows Start Campaign for a draft — offer
-        # it right after creating, instead of leaving the user to hunt for it.
-        if confirm(self, f"Campaign '{data['name']}' created as a draft.\n\nStart it now?"):
-            self.do_start()
+        # Draft-only: a new campaign NEVER starts on its own. It sits in
+        # draft until the user presses "Start Campaign" in the workspace.
+        # (Previously a "Start it now?" popup appeared right after
+        # creating, which pushed the user to start immediately.)
+        info(self, f"Campaign '{data['name']}' created as a draft.\n\n"
+                   "Jab start karna ho to workspace mein ▶ Start Campaign dabao.")
 
     def edit_campaign(self):
         c = self._campaign()
