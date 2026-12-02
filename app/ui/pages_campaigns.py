@@ -277,6 +277,7 @@ class CampaignsPage(ttk.Frame):
                 (btns2, [("Recipients", self.show_recipients), ("Attachments", self.manage_attachments),
                          ("Save as Template", self.save_as_template),
                          ("Delete", self.delete_campaign),
+                         ("Select All", self.select_all_campaigns),
                          ("Delete selected", self.delete_selected)])):
             for label, fn in labels:
                 btn = ttk.Button(row, text=label, command=fn)
@@ -586,6 +587,14 @@ class CampaignsPage(ttk.Frame):
         (info if ok else error)(self, msg)
         self.selected_id = None
         self.refresh()
+
+    def select_all_campaigns(self):
+        """Select every campaign on this page, so 'Delete selected'
+        can remove them all at once. (Ctrl+click / Shift+click still
+        select individual rows.)"""
+        self.tree.selection_set(self.tree.get_children())
+        # selection_set fires <<TreeviewSelect>> → _on_select, which
+        # shows the first selected campaign in the workspace.
 
     def delete_selected(self):
         """Web: POST /api/campaigns/delete.php with ids[] — deletes what

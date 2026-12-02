@@ -1505,13 +1505,13 @@ class CampaignProgressTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def _setup_campaign(self, emails=("a@example.com", "b@example.com", "c@example.com"),
-                        batch_size=1):
+                        batch_size=1, list_name="Launch list"):
         ok, msg, _sid = svc.create_smtp_server(self.conn, self.user, {
             "label": "S1", "host": "smtp.example.com", "port": 587,
             "encryption": "tls", "username": "u", "password": "p",
             "from_email": "sender@example.com", "from_name": "S"})
         self.assertTrue(ok, msg)
-        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "Launch list")
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, list_name)
         self.assertTrue(ok)
         for email in emails:
             ok, _, cid = svc.create_contact(self.conn, self.uid, email, "First", "Last")
@@ -1607,6 +1607,54 @@ class CampaignProgressTest(unittest.TestCase):
         self.page.refresh()
         self.root.update_idletasks()
         self.assertFalse(self.page.running_strip.winfo_ismapped())
+
+    def test_select_all_then_delete_selected_removes_them(self):
+        """Select All picks every row on the page, and Delete selected
+        removes them all in one go (confirm + result popup stubbed)."""
+        self._setup_campaign(emails=("a@example.com",), list_name="List one")
+        self._setup_campaign(emails=("d@example.com",), list_name="List two")
+        self.page.refresh()
+        self.root.update_idletasks()
+        self.assertEqual(len(self.page.tree.get_children()), 2)
+        self.page.select_all_campaigns()
+        self.assertEqual(len(self.page.tree.selection()), 2)
+        infos = []
+        orig_info, orig_confirm = pages_campaigns.info, pages_campaigns.confirm
+        pages_campaigns.info = lambda p, m, title="MailerPro": infos.append(m)
+        pages_campaigns.confirm = lambda p, m, title="Confirm": True
+        try:
+            self.page.delete_selected()
+        finally:
+            pages_campaigns.info, pages_campaigns.confirm = orig_info, orig_confirm
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0], 0)
+        # Only the "No campaigns yet" placeholder row remains.
+        children = self.page.tree.get_children()
+        self.assertEqual(len(children), 1)
+        self.assertIn("No campaigns yet",
+                      self.page.tree.item(children[0], "values")[1])
+        self.assertTrue(any("Deleted 2" in m for m in infos))
+
+    def test_select_all_delete_skips_running_campaign(self):
+        """Bulk delete follows the web rule: a running campaign is
+        skipped, the rest are deleted."""
+        self._setup_campaign(emails=("a@example.com",), list_name="List one")
+        running = self._setup_campaign(emails=("d@example.com",), list_name="List two")
+        ok, msg = svc.start_campaign(self.conn, self.uid, running)
+        self.assertTrue(ok, msg)
+        self.page.refresh()
+        self.root.update_idletasks()
+        self.page.select_all_campaigns()
+        infos = []
+        orig_info, orig_confirm = pages_campaigns.info, pages_campaigns.confirm
+        pages_campaigns.info = lambda p, m, title="MailerPro": infos.append(m)
+        pages_campaigns.confirm = lambda p, m, title="Confirm": True
+        try:
+            self.page.delete_selected()
+        finally:
+            pages_campaigns.info, pages_campaigns.confirm = orig_info, orig_confirm
+        left = self.conn.execute("SELECT id FROM campaigns").fetchall()
+        self.assertEqual([r[0] for r in left], [running])
+        self.assertTrue(any("Deleted 1" in m and "1" in m for m in infos))
 
 
 @unittest.skipUnless(os.environ.get("DISPLAY"), "needs a display (run under xvfb-run)")
