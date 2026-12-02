@@ -410,13 +410,13 @@ class SettingsPage(ttk.Frame):
         cfg = load_settings()
         self.vars = {}
         for key, label in [("app_name", "App name"),
-                           ("queue_batch_size", "Queue batch size (web default 25)"),
-                           ("queue_send_delay_ms", "Send delay between emails, ms (web default 250)"),
-                           ("queue_max_attempts", "Max attempts per job (web default 5)"),
-                           ("queue_lock_timeout_seconds", "Stale-job lock timeout, seconds (web default 300)"),
-                           ("queue_max_backoff_minutes", "Max retry backoff, minutes (web default 30)"),
-                           ("csv_max_size_bytes", "CSV import max size, bytes (web default 5242880)"),
-                           ("csv_max_rows", "CSV import max rows (web default 20000)")]:
+                           ("queue_batch_size", "Queue batch size"),
+                           ("queue_send_delay_ms", "Send delay between emails, ms"),
+                           ("queue_max_attempts", "Max attempts per job"),
+                           ("queue_lock_timeout_seconds", "Stale-job lock timeout, seconds"),
+                           ("queue_max_backoff_minutes", "Max retry backoff, minutes"),
+                           ("csv_max_size_bytes", "CSV import max size, bytes"),
+                           ("csv_max_rows", "CSV import max rows")]:
             ttk.Label(content, text=label, foreground=app.pal["text2"]).pack(
                 anchor="w", pady=(8, 3))
             var = tk.StringVar(value=str(cfg.get(key, "")))
@@ -429,7 +429,7 @@ class SettingsPage(ttk.Frame):
         ttk.Entry(content, textvariable=self.tz_var, width=48,
                   style="Settings.TEntry").pack(fill="x", pady=(0, 4))
         self.reg_var = tk.BooleanVar(value=bool(cfg.get("allow_registration")))
-        ttk.Checkbutton(content, text="Allow open self-registration (web default: closed after first admin)",
+        ttk.Checkbutton(content, text="Allow open self-registration",
                         variable=self.reg_var).pack(anchor="w", pady=10)
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(
             window, width=event.width))
