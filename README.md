@@ -108,7 +108,7 @@ every 2 seconds. Behaviour is otherwise identical to the web queue:
 | Campaign tabs / autosave (web workspace keeps several unsaved tabs) | Not implemented — desktop edits one campaign at a time via a Save dialog; test-send uses the saved campaign, not unsaved editor text |
 | Campaign recipient override (paused campaign, pending recipient) | Implemented (Edit recipient email in the Recipients window) |
 | XLSX import (web accepts .xlsx via PhpSpreadsheet) | CSV only — stdlib-only desktop has no spreadsheet reader |
-| Template HTML preview (web iframe) | Text preview with personalisation rendered (no HTML rendering in tkinter) |
+| Template / Campaign HTML preview (web sandboxed iframe) | Implemented — personalised HTML opens rendered in your default browser ("Open rendered HTML preview in browser" / "Preview HTML"); tkinter itself cannot render HTML, so the browser is the renderer |
 
 ## Security notes
 
