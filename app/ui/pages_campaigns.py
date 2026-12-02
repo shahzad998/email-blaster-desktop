@@ -12,42 +12,118 @@ from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
 
 class DashboardPage(ttk.Frame):
     def __init__(self, parent, app):
-        super().__init__(parent)
+        super().__init__(parent, padding=24)
         self.app = app
-        ttk.Label(self, text="Dashboard", font=("Segoe UI", 16, "bold")).pack(anchor="w", pady=(4, 12))
+        pal = app.pal
+        top = ttk.Frame(self)
+        top.pack(fill="x", pady=(0, 20))
+        ttk.Label(top, text="Dashboard", font=("Segoe UI", 22, "bold")).pack(anchor="w")
+        ttk.Label(top, text="Campaign performance at a glance",
+                  foreground=pal["text2"]).pack(anchor="w", pady=(3, 0))
+        ttk.Button(top, text="+ New Campaign", style="Accent.TButton",
+                   command=lambda: app.show_page("campaigns")).pack(side="right", pady=(5, 0))
+
         self.cards = ttk.Frame(self)
-        self.cards.pack(fill="x")
+        self.cards.pack(fill="x", pady=(0, 18))
         self.card_labels = {}
-        for i, key in enumerate(["total", "running", "completed", "draft",
-                                 "total_recipients", "submitted", "failed", "bounced"]):
+        for i, (key, color) in enumerate([
+                ("total", pal["accent"]), ("running", "#d4a84e"),
+                ("completed", "#5a9c7a"), ("draft", "#8993a0")]):
             title = key.replace("_", " ").title()
-            f = ttk.LabelFrame(self.cards, text=title, padding=10)
-            f.grid(row=0, column=i, padx=4, sticky="ew")
+            f = tk.Frame(self.cards, bg=pal["panel"], highlightbackground=pal["border"],
+                         highlightthickness=1, padx=18, pady=15)
+            f.grid(row=0, column=i, padx=(0 if i == 0 else 10, 0), sticky="nsew")
             self.cards.columnconfigure(i, weight=1)
-            lab = ttk.Label(f, text="0", font=("Segoe UI", 18, "bold"))
-            lab.pack()
+            tk.Label(f, text=title, bg=pal["panel"], fg=pal["text2"],
+                     font=("Segoe UI", 9)).pack(anchor="w")
+            lab = tk.Label(f, text="0", bg=pal["panel"], fg=color,
+                           font=("Segoe UI", 23, "bold"))
+            lab.pack(anchor="w", pady=(6, 0))
             self.card_labels[key] = lab
-        ttk.Label(self, text="Recent Campaigns", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(16, 6))
-        self.tree = make_tree(self, [("id", "ID"), ("name", "Name"), ("status", "Status"),
-                                     ("sent", "Sent"), ("failed", "Failed"),
-                                     ("total", "Recipients"), ("updated", "Updated")],
-                              {"id": 50, "name": 260, "status": 100})
-        ttk.Button(self, text="New Campaign", style="Accent.TButton",
-                   command=lambda: app.show_page("campaigns")).pack(anchor="e", pady=8)
+        lower = ttk.Frame(self)
+        lower.pack(fill="both", expand=True)
+        lower.columnconfigure(0, weight=1)
+        lower.columnconfigure(1, weight=1)
+        lower.rowconfigure(0, weight=1)
+
+        chart_panel = tk.Frame(lower, bg=pal["panel"], highlightbackground=pal["border"],
+                               highlightthickness=1)
+        chart_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        tk.Label(chart_panel, text="Delivery overview", bg=pal["panel"], fg=pal["text"],
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=18, pady=(16, 0))
+        tk.Label(chart_panel, text="Recipient activity", bg=pal["panel"], fg=pal["muted"],
+                 font=("Segoe UI", 9)).pack(anchor="w", padx=18, pady=(2, 0))
+        self.chart = tk.Canvas(chart_panel, bg=pal["panel"], highlightthickness=0, height=230)
+        self.chart.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+        self.chart.bind("<Configure>", lambda _event: self._draw_chart())
+        self.chart_values = {}
+
+        table_panel = tk.Frame(lower, bg=pal["panel"], highlightbackground=pal["border"],
+                               highlightthickness=1)
+        table_panel.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        tk.Label(table_panel, text="Recent campaigns", bg=pal["panel"], fg=pal["text"],
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=18, pady=(16, 10))
+        self.tree = make_tree(table_panel, [
+            ("id", "ID"), ("name", "Campaign"), ("status", "Status"),
+            ("sent", "Sent"), ("failed", "Failed"), ("total", "Recipients"),
+            ("updated", "Updated")],
+            {"id": 42, "name": 140, "status": 82, "sent": 56,
+             "failed": 56, "total": 82, "updated": 130})
+        self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 12))
+        scroll = ttk.Scrollbar(table_panel, orient="horizontal", command=self.tree.xview)
+        scroll.pack(fill="x", padx=10, pady=(0, 10))
+        self.tree.configure(xscrollcommand=scroll.set)
+
+        actions = ttk.Frame(self)
+        actions.pack(fill="x", pady=(16, 0))
+        for label, key in [("Campaign Workspace", "campaigns"),
+                           ("Manage Contacts", "contacts"),
+                           ("Email Templates", "templates")]:
+            ttk.Button(actions, text=label,
+                       command=lambda page=key: app.show_page(page)).pack(
+                           side="left", fill="x", expand=True, padx=(0, 8))
 
     def refresh(self):
         s = svc.dashboard_summary(self.app.conn, self.app.user["id"])
         for k, lab in self.card_labels.items():
             lab.config(text=f"{s[k]:,}")
+        self.chart_values = {
+            "Recipients": s["total_recipients"], "Submitted": s["submitted"],
+            "Failed": s["failed"], "Bounced": s["bounced"]}
+        self._draw_chart()
         clear_tree(self.tree)
         rows = svc.recent_campaigns(self.app.conn, self.app.user["id"])
         if not rows:
-            self.tree.insert("", "end", values=("", "No campaigns yet — create your first campaign in the Campaign Workspace.", "", "", "", "", ""))
+            self.tree.insert("", "end", values=("", "No campaigns yet", "", "", "", "", ""))
             return
         for c in rows:
             self.tree.insert("", "end", values=(c["id"], c["name"], c["status"],
                                                 c["sent_count"], c["failed_count"],
                                                 c["total_recipients"], c["updated_at"]))
+
+    def _draw_chart(self):
+        if not hasattr(self, "chart_values"):
+            return
+        canvas = self.chart
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width < 50 or height < 80:
+            return
+        values = list(self.chart_values.items())
+        maximum = max((value for _, value in values), default=0) or 1
+        colors = [self.app.pal["accent"], "#d4a84e", "#e8756d", "#8993a0"]
+        baseline = height - 34
+        top = 24
+        slot = width / len(values)
+        for index, ((label, value), color) in enumerate(zip(values, colors)):
+            x = slot * index + slot / 2
+            bar_height = max(3, (baseline - top) * value / maximum)
+            canvas.create_text(x, baseline - bar_height - 12, text=f"{value:,}",
+                               fill=self.app.pal["text2"], font=("Segoe UI", 9))
+            canvas.create_rectangle(x - 15, baseline - bar_height, x + 15, baseline,
+                                   fill=color, outline="")
+            canvas.create_text(x, baseline + 16, text=label, fill=self.app.pal["muted"],
+                               font=("Segoe UI", 8))
 
 
 class CampaignsPage(ttk.Frame):

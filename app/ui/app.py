@@ -30,10 +30,11 @@ class App:
         self.conn = conn
         self.user = user
         self.settings = load_settings()
-        self.theme = "dark"
+        self.theme = "light"
         self.pal = palette(self.theme)
         root.title(f"{self.settings.get('app_name', 'MailerPro')} — Desktop")
-        root.geometry("1180x760")
+        root.geometry("1240x800")
+        root.minsize(1000, 680)
         root.configure(bg=self.pal["bg"])
         style_for(root, self.pal)
         self.worker = QueueWorker(DB_PATH, on_event=self._on_worker_event)
@@ -41,15 +42,15 @@ class App:
 
         shell = ttk.Frame(root)
         shell.pack(fill="both", expand=True)
-        sidebar = ttk.Frame(shell, width=210)
+        sidebar = tk.Frame(shell, width=220, bg="#292b2e")
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
-        ttk.Label(sidebar, text=self.settings.get("app_name", "MailerPro"),
-                  font=("Segoe UI", 15, "bold")).pack(anchor="w", padx=12, pady=(12, 2))
-        ttk.Label(sidebar, text=f"{user['name']}  ({user['role']})",
-                  foreground=self.pal["text2"]).pack(anchor="w", padx=12, pady=(0, 10))
-        ttk.Label(sidebar, text=f"Worker: running  •  DB: email_blaster.db",
-                  foreground=self.pal["muted"], wraplength=190).pack(anchor="w", padx=12, pady=(0, 8))
+        tk.Label(sidebar, text=self.settings.get("app_name", "MailerPro"),
+                 bg="#292b2e", fg="#ffffff", font=("Segoe UI", 16, "bold")).pack(
+                     anchor="w", padx=18, pady=(24, 4))
+        tk.Label(sidebar, text=f"{user['name']}  ·  {user['role']}",
+                 bg="#292b2e", fg="#a9adb3", font=("Segoe UI", 9)).pack(
+                     anchor="w", padx=18, pady=(0, 20))
 
         self.pages: dict[str, ttk.Frame] = {}
         self.buttons: dict[str, ttk.Button] = {}
@@ -69,19 +70,24 @@ class App:
         for group, items in groups:
             if not items:
                 continue
-            ttk.Label(sidebar, text=group.upper(), font=("Segoe UI", 9, "bold"),
-                      foreground=self.pal["muted"]).pack(anchor="w", padx=12, pady=(10, 2))
+            tk.Label(sidebar, text=group.upper(), bg="#292b2e", fg="#777d85",
+                     font=("Segoe UI", 8, "bold")).pack(
+                         anchor="w", padx=18, pady=(12, 4))
             for key, label, cls in items:
                 page = cls(container, self)
                 page.pack(fill="both", expand=True)
                 page.pack_forget()
                 self.pages[key] = page
                 btn = ttk.Button(sidebar, text=label,
+                                 style="Sidebar.TButton",
                                  command=lambda k=key: self.show_page(k))
-                btn.pack(fill="x", padx=8, pady=1)
+                btn.pack(fill="x", padx=10, pady=1)
                 self.buttons[key] = btn
-        ttk.Button(sidebar, text="Log out", command=self.logout).pack(
-            side="bottom", fill="x", padx=8, pady=10)
+        tk.Label(sidebar, text="Worker running  ·  Local database",
+                 bg="#292b2e", fg="#777d85", font=("Segoe UI", 8)).pack(
+                     side="bottom", anchor="w", padx=18, pady=(0, 8))
+        ttk.Button(sidebar, text="Log out", style="Sidebar.TButton",
+                   command=self.logout).pack(side="bottom", fill="x", padx=10, pady=10)
         self.current = None
         self.show_page("dashboard")
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -103,6 +109,9 @@ class App:
         if self.current:
             self.pages[self.current].pack_forget()
         self.current = key
+        for button_key, button in self.buttons.items():
+            button.configure(style="SidebarActive.TButton" if button_key == key
+                             else "Sidebar.TButton")
         page = self.pages[key]
         page.pack(fill="both", expand=True)
         if hasattr(page, "refresh"):

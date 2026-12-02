@@ -18,16 +18,23 @@ def style_for(root, pal: dict):
     st.configure("TButton", background=pal["panel_alt"], foreground=pal["text"],
                  bordercolor=pal["border"], font=("Segoe UI", 10), padding=6)
     st.map("TButton", background=[("active", pal["border"])])
+    st.configure("Sidebar.TButton", background="#292b2e", foreground="#b8bcc2",
+                 borderwidth=0, anchor="w", font=("Segoe UI", 10), padding=(12, 9))
+    st.map("Sidebar.TButton", background=[("active", "#373a3e")],
+           foreground=[("active", "#ffffff")])
+    st.configure("SidebarActive.TButton", background="#49aa9a", foreground="#ffffff",
+                 borderwidth=0, anchor="w", font=("Segoe UI", 10, "bold"), padding=(12, 9))
+    st.map("SidebarActive.TButton", background=[("active", "#379886")])
     st.configure("Accent.TButton", background=pal["accent"],
                  foreground=pal["accent_fg"], font=("Segoe UI", 10, "bold"))
     st.configure("TEntry", fieldbackground=pal["input"], foreground=pal["text"],
                  bordercolor=pal["border"])
     st.configure("TCombobox", fieldbackground=pal["input"], foreground=pal["text"])
-    st.configure("Treeview", background=pal["input"], foreground=pal["text"],
+    st.configure("Treeview", background=pal["panel"], foreground=pal["text"],
                  fieldbackground=pal["input"], bordercolor=pal["border"],
-                 rowheight=26, font=("Segoe UI", 10))
+                 rowheight=32, font=("Segoe UI", 10))
     st.configure("Treeview.Heading", background=pal["panel_alt"],
-                 foreground=pal["text"], font=("Segoe UI", 10, "bold"))
+                 foreground=pal["text2"], font=("Segoe UI", 9, "bold"), padding=(8, 8))
     st.map("Treeview", background=[("selected", pal["accent"])],
            foreground=[("selected", pal["accent_fg"])])
     st.configure("TNotebook", background=pal["bg"], borderwidth=0)
@@ -90,13 +97,24 @@ class FormDialog(tk.Toplevel):
     def __init__(self, parent, title, fields, initial=None, pal=None):
         super().__init__(parent)
         self.title(title)
-        self.resizable(False, False)
+        self.resizable(True, True)
         self.result = None
         self.vars = {}
         initial = initial or {}
         pal = pal or {}
-        frame = ttk.Frame(self, padding=16)
-        frame.pack(fill="both", expand=True)
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=16, pady=(16, 8))
+        canvas = tk.Canvas(body, highlightthickness=0, bg=pal.get("panel", "#fff"))
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        frame = ttk.Frame(canvas)
+        window = canvas.create_window((0, 0), window=frame, anchor="nw")
+        frame.bind("<Configure>", lambda _e: canvas.configure(
+            scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(
+            window, width=e.width))
         for key, label, kind, options in fields:
             ttk.Label(frame, text=label).pack(anchor="w", pady=(8, 2))
             if kind == "multiline":
@@ -123,14 +141,35 @@ class FormDialog(tk.Toplevel):
                 self.vars[key] = var
                 show = "*" if kind == "password" else ""
                 ttk.Entry(frame, textvariable=var, show=show, width=60).pack(fill="x")
-        btns = ttk.Frame(frame)
-        btns.pack(fill="x", pady=(16, 0))
-        ttk.Button(btns, text="Save", style="Accent.TButton",
+        footer = ttk.Frame(self, padding=(16, 8, 16, 12))
+        footer.pack(fill="x", side="bottom")
+        ttk.Button(footer, text="Save", style="Accent.TButton",
                    command=self._save).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(footer, text="Cancel", command=self.destroy).pack(side="right")
+        canvas.bind("<MouseWheel>", lambda event: self._scroll(canvas, event))
+        self._bind_scroll(canvas, frame)
+        self.update_idletasks()
+        width = min(max(frame.winfo_reqwidth() + 52, 560),
+                    self.winfo_screenwidth() - 80)
+        height = min(max(frame.winfo_reqheight() + footer.winfo_reqheight() + 40, 360),
+                     self.winfo_screenheight() - 100)
+        x = max(0, min(parent.winfo_rootx() + (parent.winfo_width() - width) // 2,
+                       self.winfo_screenwidth() - width))
+        y = max(0, min(parent.winfo_rooty() + (parent.winfo_height() - height) // 2,
+                       self.winfo_screenheight() - height))
+        self.geometry(f"{width}x{height}+{x}+{y}")
         self.transient(parent)
         self.grab_set()
         self.wait_window(self)
+
+    def _bind_scroll(self, canvas, widget):
+        widget.bind("<MouseWheel>", lambda event: self._scroll(canvas, event))
+        for child in widget.winfo_children():
+            self._bind_scroll(canvas, child)
+
+    def _scroll(self, canvas, event):
+        canvas.yview_scroll(-int(event.delta / 120), "units")
+        return "break"
 
     def _save(self):
         out = {}

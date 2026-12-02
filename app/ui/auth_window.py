@@ -12,14 +12,15 @@ from .theme import palette
 
 
 def run_login(root, conn):
-    pal = palette("dark")
+    pal = palette("light")
     style_for(root, pal)
     root.title(f"{load_settings().get('app_name', 'MailerPro')} — Sign in")
-    root.geometry("420x420")
-    frame = ttk.Frame(root, padding=24)
+    root.geometry("460x500")
+    root.configure(bg=pal["bg"])
+    frame = ttk.Frame(root, padding=32)
     frame.pack(fill="both", expand=True)
     ttk.Label(frame, text=load_settings().get("app_name", "MailerPro"),
-              font=("Segoe UI", 20, "bold")).pack(pady=(8, 2))
+              font=("Segoe UI", 22, "bold")).pack(pady=(12, 4))
     ttk.Label(frame, text="Desktop email broadcasting — sign in to continue.",
               foreground=pal["text2"]).pack(pady=(0, 16))
     mode = tk.StringVar(value="login")
