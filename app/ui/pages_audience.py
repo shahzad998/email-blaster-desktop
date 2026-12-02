@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from .. import services as svc
-from ..csv_import import analyze_csv, commit_rows
+from ..csv_import import analyze_file, commit_rows
 from ..personalization import render
 from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
                       open_rendered_html_preview, selected_ids, warn)
@@ -34,7 +34,7 @@ class ContactsPage(ttk.Frame):
                      width=14)
         status_combo.pack(side="left", padx=6)
         status_combo.bind("<<ComboboxSelected>>", lambda _e: self._search())
-        for label, fn in [("Import CSV", self.import_csv), ("Export CSV", self.export_csv),
+        for label, fn in [("Import CSV / Excel", self.import_csv), ("Export CSV / Excel", self.export_csv),
                           ("Delete selected", self.delete_selected), ("+ Add", self.add_contact)]:
             ttk.Button(top, text=label, command=fn).pack(side="right", padx=2)
         bar = ttk.Frame(self)
@@ -231,23 +231,26 @@ class ContactsPage(ttk.Frame):
 
     def export_csv(self):
         path = filedialog.asksaveasfilename(defaultextension=".csv",
-                                            filetypes=[("CSV", "*.csv")])
+                                            filetypes=[("CSV", "*.csv"),
+                                                       ("Excel", "*.xlsx")])
         if not path:
             return
-        n = svc.export_contacts_csv(self.app.conn, self.app.user["id"], path)
+        n = svc.export_contacts(self.app.conn, self.app.user["id"], path)
         info(self, f"Exported {n} contact(s) to {path}.")
 
     def import_csv(self):
-        path = filedialog.askopenfilename(filetypes=[("CSV files", "*.csv")])
+        path = filedialog.askopenfilename(
+            filetypes=[("CSV and Excel files", "*.csv *.xlsx"),
+                       ("CSV files", "*.csv"), ("Excel files", "*.xlsx")])
         if not path:
             return
-        result = analyze_csv(path, self.app.user["id"], self.app.conn)
+        result = analyze_file(path, self.app.user["id"], self.app.conn)
         if not result.get("ok"):
             error(self, result["error"])
             return
         lists = svc.list_contact_lists(self.app.conn, self.app.user["id"])
         win = tk.Toplevel(self)
-        win.title("CSV Import — Preview")
+        win.title("Import — Preview")
         ttk.Label(win, text=(
             f"Total rows: {result['total_rows']}   Valid new: {result['valid_count']}   "
             f"Will import as unsubscribed: {result.get('suppressed_count', 0)}   "
@@ -308,7 +311,9 @@ class ContactsPage(ttk.Frame):
             res = commit_rows(self.app.conn, self.app.user["id"],
                               result["valid_rows"], list_id,
                               existing_ids=existing_ids,
-                              ignore_existing=ignore_var.get())
+                              ignore_existing=ignore_var.get(),
+                              source="xlsx_import" if path.lower().endswith(".xlsx")
+                              else "csv_import")
             msg = f"Imported {res['created']} contact(s)."
             if res.get("added_existing_to_list"):
                 msg += f" {res['added_existing_to_list']} existing contact(s) added to the selected list."

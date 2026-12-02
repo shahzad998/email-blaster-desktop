@@ -15,12 +15,14 @@ import tempfile
 import tkinter as tk
 import types
 import unittest
+import zipfile
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import auth, services as svc  # noqa: E402
-from app.csv_import import analyze_csv, commit_rows  # noqa: E402
+from app.csv_import import analyze_csv, analyze_file, commit_rows  # noqa: E402
+from app.spreadsheet import read_rows, write_xlsx  # noqa: E402
 from app.database import SCHEMA, connect, init_db, TABLES  # noqa: E402
 from app.personalization import render, variables_for_contact  # noqa: E402
 from app.queue_worker import QueueWorker, reserve_pacing  # noqa: E402
@@ -2774,6 +2776,138 @@ class WorkspaceWindowsTest(unittest.TestCase):
         win = self._toplevel()
         self.assertIn("Recipient Queue", win.title())
         self.assertIsNotNone(self._find_tree(win))
+
+
+class SpreadsheetTest(unittest.TestCase):
+    """CSV and Excel (.xlsx) contacts import/export, stdlib only."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_xlsx_roundtrip(self):
+        path = os.path.join(self.tmp.name, "contacts.xlsx")
+        headers = ["email", "first_name", "last_name", "var1"]
+        rows = [
+            ["sara@example.com", "Sara", "Ahmed", "VIP"],
+            ["ali@example.com", "Ali", "Khan", ""],
+            ["zoe@example.com", "Zo\u00eb", "O'Brien", "=cmd"],
+        ]
+        write_xlsx(path, headers, rows)
+        self.assertEqual(read_rows(path), [headers] + rows)
+
+    def test_read_real_world_xlsx(self):
+        """A hand-built workbook using shared strings, inline strings,
+        formula strings, booleans, numbers and sparse cells, like real
+        Excel files do, not just our own writer's output."""
+        ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        path = os.path.join(self.tmp.name, "real.xlsx")
+        shared = ("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                  f"<sst xmlns=\"{ns}\" count=\"4\" uniqueCount=\"4\">"
+                  "<si><t>email</t></si><si><t>first_name</t></si>"
+                  "<si><t>sara@example.com</t></si><si><t>Khan</t></si></sst>")
+        sheet = ("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                 f"<worksheet xmlns=\"{ns}\"><sheetData>"
+                 "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c>"
+                 "<c r=\"B1\" t=\"s\"><v>1</v></c>"
+                 "<c r=\"C1\" t=\"inlineStr\"><is><t>last_name</t></is></c></row>"
+                 "<row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c>"
+                 "<c r=\"B2\" t=\"str\"><v>Sara</v></c>"
+                 "<c r=\"C2\"><v>42</v></c>"
+                 "<c r=\"D2\" t=\"b\"><v>1</v></c></row>"
+                 "<row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>bad-email</t></is></c>"
+                 "<c r=\"C3\" t=\"s\"><v>3</v></c></row>"
+                 "<row r=\"4\"><c r=\"A4\" t=\"e\"><v>#DIV/0!</v></c></row>"
+                 "</sheetData></worksheet>")
+        workbook = ("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                    f"<workbook xmlns=\"{ns}\" xmlns:r=\"{rns}\">"
+                    "<sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")
+        rels = ("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+                "</Relationships>")
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("xl/workbook.xml", workbook)
+            zf.writestr("xl/_rels/workbook.xml.rels", rels)
+            zf.writestr("xl/sharedStrings.xml", shared)
+            zf.writestr("xl/worksheets/sheet1.xml", sheet)
+        self.assertEqual(read_rows(path), [
+            ["email", "first_name", "last_name", ""],
+            ["sara@example.com", "Sara", "42", "TRUE"],
+            ["bad-email", "", "Khan", ""],
+            ["", "", "", ""],
+        ])
+
+    def test_analyze_xlsx_matches_csv(self):
+        svc.create_contact(self.conn, self.uid, "ali@example.com", "Ali", "Khan")
+        path = os.path.join(self.tmp.name, "contacts.xlsx")
+        write_xlsx(path, ["email", "first_name", "last_name"], [
+            ["sara@example.com", "Sara", "Ahmed"],
+            ["bad-email", "Bad", "User"],
+            ["ali@example.com", "Ali", "Dup"],
+            ["sara@example.com", "Sara", "Dup"],
+        ])
+        result = analyze_file(path, self.uid, self.conn)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["valid_count"], 1)
+        self.assertEqual(result["invalid_count"], 1)
+        self.assertEqual(result["duplicate_in_file_count"], 1)
+        self.assertEqual(result["duplicate_in_db_count"], 1)
+        res = commit_rows(self.conn, self.uid, result["valid_rows"],
+                          source="xlsx_import")
+        self.assertEqual(res["created"], 1)
+        row = self.conn.execute(
+            "SELECT consent_source FROM contacts WHERE email='sara@example.com'"
+        ).fetchone()
+        self.assertEqual(row[0], "xlsx_import")
+
+    def test_analyze_file_accepts_csv_too(self):
+        path = os.path.join(self.tmp.name, "contacts.csv")
+        with open(path, "w") as f:
+            f.write("email,first_name,last_name\nsara@example.com,Sara,Ahmed\n")
+        result = analyze_file(path, self.uid, self.conn)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["valid_count"], 1)
+
+    def test_analyze_rejects_other_extensions(self):
+        path = os.path.join(self.tmp.name, "contacts.txt")
+        with open(path, "w") as f:
+            f.write("email\nsara@example.com\n")
+        result = analyze_file(path, self.uid, self.conn)
+        self.assertFalse(result["ok"])
+        self.assertIn(".csv and .xlsx", result["error"])
+
+    def test_export_xlsx(self):
+        svc.create_contact(self.conn, self.uid, "ali@example.com", "=cmd", "Khan")
+        svc.create_contact(self.conn, self.uid, "sara@example.com", "Sara", "Ahmed")
+        path = os.path.join(self.tmp.name, "out.xlsx")
+        n = svc.export_contacts(self.conn, self.uid, path)
+        self.assertEqual(n, 2)
+        rows = read_rows(path)
+        self.assertEqual(rows[0],
+                         ["email", "first_name", "last_name", "status", "created_at"])
+        self.assertEqual(len(rows), 3)
+        first_names = {r[1] for r in rows[1:]}
+        self.assertIn("'=cmd", first_names)
+        self.assertIn("Sara", first_names)
+
+    def test_export_csv_still_works(self):
+        svc.create_contact(self.conn, self.uid, "ali@example.com", "Ali", "Khan")
+        path = os.path.join(self.tmp.name, "out.csv")
+        n = svc.export_contacts(self.conn, self.uid, path)
+        self.assertEqual(n, 1)
+        with open(path) as f:
+            self.assertEqual(f.readline().strip(),
+                             "email,first_name,last_name,status,created_at")
 
 
 if __name__ == "__main__":

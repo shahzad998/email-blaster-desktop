@@ -299,26 +299,40 @@ def delete_many_contacts(conn, user_id, ids):
     return cur.rowcount
 
 
+def _contact_export_rows(conn, user_id):
+    """All contacts for export: header plus sanitised rows."""
+    headers = ["email", "first_name", "last_name", "status", "created_at"]
+    cur = conn.execute(
+        "SELECT email, first_name, last_name, status, created_at"
+        " FROM contacts WHERE user_id=? ORDER BY created_at DESC, id DESC",
+        (user_id,))
+    rows = [[sanitize_export_cell(r["email"]),
+             sanitize_export_cell(r["first_name"]),
+             sanitize_export_cell(r["last_name"]),
+             sanitize_export_cell(r["status"]),
+             sanitize_export_cell(r["created_at"])] for r in cur]
+    return headers, rows
+
+
+def export_contacts(conn, user_id, path) -> int:
+    """Export all contacts to .csv or .xlsx, by file extension."""
+    from .spreadsheet import write_xlsx
+    headers, rows = _contact_export_rows(conn, user_id)
+    if path.lower().endswith(".xlsx"):
+        write_xlsx(path, headers, rows)
+    else:
+        import csv
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(headers)
+            w.writerows(rows)
+    return len(rows)
+
+
 def export_contacts_csv(conn, user_id, path) -> int:
     """Web: ContactService::streamExport — ALL contacts, streamed (no
     row cap); columns email,first_name,last_name,status,created_at."""
-    import csv
-    n = 0
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["email", "first_name", "last_name", "status", "created_at"])
-        cur = conn.execute(
-            "SELECT email, first_name, last_name, status, created_at"
-            " FROM contacts WHERE user_id=? ORDER BY created_at DESC, id DESC",
-            (user_id,))
-        for r in cur:
-            w.writerow([sanitize_export_cell(r["email"]),
-                        sanitize_export_cell(r["first_name"]),
-                        sanitize_export_cell(r["last_name"]),
-                        sanitize_export_cell(r["status"]),
-                        sanitize_export_cell(r["created_at"])])
-            n += 1
-    return n
+    return export_contacts(conn, user_id, path)
 
 
 def is_suppressed(conn, user_id, email) -> bool:
