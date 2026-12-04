@@ -13,8 +13,12 @@ app asks the server on launch and caches the answer for offline use.
 - `api/activate.php` — first activation of a key on a machine
 - `api/check.php` — license + expiry + machine check
 - `api/deactivate.php` — free one machine slot
-- `admin/` — panel to create keys, extend, revoke, remove machines
-- `tools/make-admin-password.php` — prints a password hash for config.php
+- `admin/` — panel to create keys, extend, revoke, remove machines.
+  The first visit shows a one-time setup form: whoever completes
+  it first becomes the admin, and the form never appears again.
+  There is no registration page.
+- `tools/reset-admin-password.php` — resets the admin password in
+  the database, for when it is forgotten.
 
 ## Setup on XAMPP
 
@@ -25,12 +29,13 @@ app asks the server on launch and caches the answer for offline use.
    `email_blaster_license` database.
 4. Copy `config.example.php` to `config.php`. XAMPP MySQL defaults
    (user `root`, empty password) already match.
-5. Set the admin password. In a command window:
-   `cd C:\xampp\htdocs\email-blaster-license` then
-   `C:\xampp\php\php.exe tools\make-admin-password.php YourPassword`
-   Copy the printed hash into `config.php` as `admin_password_hash`.
-6. Open `http://localhost/email-blaster-license/admin/` and sign in.
-   Create the first license and save the key it shows (it is shown
+5. Open `http://localhost/email-blaster-license/admin/`. The first
+   visit shows a setup form: set the admin password and you become
+   the admin. The form never appears again, and there is no
+   registration page. If you forget the password later, reset it
+   with `C:\xampp\php\php.exe tools\reset-admin-password.php
+   NewPassword` from inside the backend folder.
+6. Create the first license and save the key it shows (it is shown
    only once, keys are stored hashed).
 
 ## API contract (for the desktop app)

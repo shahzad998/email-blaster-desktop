@@ -89,6 +89,36 @@ function machines_used(PDO $pdo, int $license_id): int
     return (int) $stmt->fetchColumn();
 }
 
+/* Admin account helpers. The admin lives in the database, not in
+   config: the first run shows a one-time setup form, whoever
+   completes it first becomes the admin, and after that only the
+   login form ever appears. There is no registration page. */
+function admin_exists(PDO $pdo): bool
+{
+    return (int) $pdo->query('SELECT COUNT(*) FROM admin_users')->fetchColumn() > 0;
+}
+
+/* Create the first (and only) admin account. False when one exists. */
+function create_admin(PDO $pdo, string $password): bool
+{
+    if (admin_exists($pdo)) {
+        return false;
+    }
+    $pdo->prepare('INSERT INTO admin_users (password_hash) VALUES (?)')
+        ->execute([password_hash($password, PASSWORD_DEFAULT)]);
+    return true;
+}
+
+/* Check a password against the stored admin hash. */
+function admin_password_ok(PDO $pdo, string $password): bool
+{
+    $row = $pdo->query('SELECT password_hash FROM admin_users ORDER BY id ASC LIMIT 1')->fetch();
+    if ($row === false) {
+        return false;
+    }
+    return password_verify($password, (string) $row['password_hash']);
+}
+
 /* Admin session helpers. */
 function admin_logged_in(): bool
 {
