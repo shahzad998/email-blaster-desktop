@@ -64,12 +64,6 @@ ATTACHMENTS_DIR = os.path.join(BASE_DIR, "storage", "attachments")
 # building the exe you sell. Empty means NO license check at all
 # (development only): the app runs without a key.
 LICENSE_SERVER_URL = ""
-# License state (key, plan, expiry, last successful check) lives in
-# this gitignored file next to the DB. The app checks online on
-# launch; without internet it keeps working for this many days after
-# the last successful check, then asks to go online again.
-LICENSE_PATH = os.path.join(BASE_DIR, ".license.json")
-LICENSE_OFFLINE_GRACE_DAYS = 7
 
 
 def load_settings() -> dict:

@@ -4,7 +4,6 @@ email_blaster.db-*
 .smtp_key
 .session.json
 settings.json
-.license.json
 backend/config.php
 __pycache__/
 *.pyc
