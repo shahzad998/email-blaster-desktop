@@ -9,11 +9,6 @@ return [
     'db_user' => 'root',
     'db_pass' => '',
 
-    /* Admin password hash for the admin panel. Generate one with:
-       C:\xampp\php\php.exe tools\make-admin-password.php YourPassword
-       then paste the printed hash here. Leave empty until you do. */
-    'admin_password_hash' => '',
-
     /* Default machines per new license (admin can change per license). */
     'default_max_machines' => 1,
 
@@ -22,3 +17,9 @@ return [
        expiry date, the app decides the offline grace. */
     'offline_grace_days' => 7,
 ];
+
+/* The admin password is NOT stored here. The first time you open the
+   admin panel, a one-time setup form creates the admin account.
+   Whoever completes it first becomes the admin, and the form never
+   appears again. To reset a forgotten password, run:
+   C:\xampp\php\php.exe tools\reset-admin-password.php NewPassword */

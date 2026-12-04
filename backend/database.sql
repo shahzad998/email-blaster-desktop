@@ -31,3 +31,11 @@ CREATE TABLE IF NOT EXISTS activations (
     UNIQUE KEY uniq_license_hwid (license_id, hwid),
     FOREIGN KEY (license_id) REFERENCES licenses(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+
+/* Admin account for the panel. Created once, on first run, from the
+   setup form. Only one admin exists; there is no registration page. */
+CREATE TABLE IF NOT EXISTS admin_users (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    password_hash VARCHAR(255) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB;

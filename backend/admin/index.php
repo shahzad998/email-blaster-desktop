@@ -6,7 +6,14 @@ require __DIR__ . '/../includes/db.php';
 require __DIR__ . '/../includes/helpers.php';
 require_admin();
 
-$pdo = db();
+$pdo = null;
+try {
+    $pdo = db();
+} catch (Throwable $e) {
+    http_response_code(500);
+    echo '<p>Setup needed: ' . htmlspecialchars($e->getMessage()) . '</p>';
+    exit;
+}
 $q = trim((string) ($_GET['q'] ?? ''));
 if ($q !== '') {
     $stmt = $pdo->prepare("SELECT l.*, COUNT(a.id) AS machines_used FROM licenses l LEFT JOIN activations a ON a.license_id = l.id WHERE l.customer_email LIKE ? GROUP BY l.id ORDER BY l.created_at DESC");

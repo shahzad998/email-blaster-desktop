@@ -4,7 +4,11 @@ function db(): PDO
 {
     static $pdo = null;
     if ($pdo === null) {
-        $cfg = require __DIR__ . '/../config.php';
+        $path = __DIR__ . '/../config.php';
+        if (!file_exists($path)) {
+            throw new RuntimeException('config.php is missing. Copy config.example.php to config.php and fill in your values.');
+        }
+        $cfg = require $path;
         $pdo = new PDO(
             'mysql:host=' . $cfg['db_host'] . ';dbname=' . $cfg['db_name'] . ';charset=utf8mb4',
             $cfg['db_user'],
