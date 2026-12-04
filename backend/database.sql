@@ -3,7 +3,7 @@
    choose this file. Or from the MySQL shell:
    mysql -u root < database.sql
 */
-CREATE DATABASE IF NOT EXISTS email_blaster_license
+CREATE DATABASE IF NOT EXISTS Email_blaster_license
   CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE email_blaster_license;
 
