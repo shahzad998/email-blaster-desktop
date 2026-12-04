@@ -30,6 +30,10 @@ CREATE TABLE IF NOT EXISTS user_sessions (
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS license_key (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  key TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER,
@@ -239,7 +243,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 """
 
 TABLES = [
-    "users", "user_sessions", "audit_logs", "campaigns", "campaign_recipients",
+    "users", "user_sessions", "license_key", "audit_logs", "campaigns", "campaign_recipients",
     "campaign_templates", "campaign_smtp_pacing", "contacts", "contact_lists",
     "contact_list_members", "email_events", "email_jobs",
     "email_templates", "smtp_servers", "smtp_server_backups",

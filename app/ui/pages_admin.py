@@ -433,7 +433,8 @@ class SettingsPage(ttk.Frame):
                         variable=self.reg_var).pack(anchor="w", pady=10)
         ttk.Label(content, text="License", font=("Segoe UI", 14, "bold")).pack(
             anchor="w", pady=(16, 4))
-        self.license_status_var = tk.StringVar(value=lic_mod.license_summary())
+        self.license_status_var = tk.StringVar(
+            value=lic_mod.license_summary(self.app.conn))
         ttk.Label(content, textvariable=self.license_status_var,
                   wraplength=700, justify="left").pack(anchor="w", pady=(0, 6))
         ttk.Button(content, text="Deactivate license on this machine",
@@ -454,7 +455,8 @@ class SettingsPage(ttk.Frame):
 
     def refresh(self):
         if hasattr(self, "license_status_var"):
-            self.license_status_var.set(lic_mod.license_summary())
+            self.license_status_var.set(
+                lic_mod.license_summary(self.app.conn))
 
     def deactivate_license(self):
         if not LICENSE_SERVER_URL:
@@ -462,7 +464,7 @@ class SettingsPage(ttk.Frame):
             return
         if not confirm(self, "Deactivate the license on this machine? You will need the key again to use the app here."):
             return
-        ok, msg = lic_mod.deactivate_key(LICENSE_SERVER_URL)
+        ok, msg = lic_mod.deactivate_key(LICENSE_SERVER_URL, self.app.conn)
         (info if ok else error)(self, msg)
         self.refresh()
 

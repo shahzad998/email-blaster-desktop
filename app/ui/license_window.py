@@ -9,7 +9,7 @@ from tkinter import ttk
 from .. import licensing as lic_mod
 
 
-def show_license_window(root, server_url: str, message: str) -> bool:
+def show_license_window(root, server_url: str, message: str, conn) -> bool:
     """Open the activation window and wait. Returns True when a key
     was activated, False when the user closed the window."""
     win = tk.Toplevel(root)
@@ -26,7 +26,7 @@ def show_license_window(root, server_url: str, message: str) -> bool:
 
     def activate():
         key = key_var.get().strip()
-        ok, msg = lic_mod.activate_key(server_url, key)
+        ok, msg = lic_mod.activate_key(server_url, key, conn)
         status_var.set(msg)
         if ok:
             result["ok"] = True

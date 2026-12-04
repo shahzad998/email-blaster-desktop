@@ -1,25 +1,21 @@
 """License check for the paid desktop app (stdlib only).
 
-The license server (backend/) is the source of truth: it issues keys,
-binds them to machines and reports the expiry date. This module asks
-the server on launch, stores the answer in .license.json next to the
-DB, and lets the app keep working offline for LICENSE_OFFLINE_GRACE_DAYS
-after the last successful check. The PC clock is never trusted alone:
-a clock rolled back before the last check forces an online check.
+Simple by design: the app stores ONLY the license key, in its own
+database, and fetches everything else (plan, expiry date, machine
+limit) from the license server on every launch. No license file is
+created anywhere, so there is nothing on the PC to edit: the server
+is the source of truth, and without internet the app cannot check
+the license and does not open.
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import platform
 import sys
 import uuid
-from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-
-from .config import LICENSE_OFFLINE_GRACE_DAYS, LICENSE_PATH
 
 # (status, message) states returned by gate_status.
 OK = "ok"
@@ -43,45 +39,26 @@ def machine_id() -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def load_license(path: str = LICENSE_PATH) -> dict | None:
+def load_key(conn) -> str | None:
+    """The stored license key, or None when the app was never
+    activated on this machine."""
     try:
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict) and data.get("key"):
-                return data
-    except Exception:
-        pass
-    return None
-
-
-def save_license(data: dict, path: str = LICENSE_PATH) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-
-
-def clear_license(path: str = LICENSE_PATH) -> None:
-    try:
-        if os.path.exists(path):
-            os.remove(path)
-    except Exception:
-        pass
-
-
-def _parse_dt(value) -> datetime | None:
-    if not value:
-        return None
-    try:
-        return datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S").replace(
-            tzinfo=timezone.utc)
+        row = conn.execute(
+            "SELECT key FROM license_key WHERE id = 1").fetchone()
     except Exception:
         return None
+    return row[0] if row else None
 
 
-def _fmt_dt(value) -> str:
-    if isinstance(value, datetime):
-        return value.strftime("%Y-%m-%d %H:%M:%S")
-    return str(value or "")
+def save_key(conn, key: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO license_key (id, key) VALUES (1, ?)",
+                 (key,))
+    conn.commit()
+
+
+def clear_key(conn) -> None:
+    conn.execute("DELETE FROM license_key WHERE id = 1")
+    conn.commit()
 
 
 def _api_call(server_url: str, endpoint: str, payload: dict,
@@ -107,9 +84,9 @@ def _api_call(server_url: str, endpoint: str, payload: dict,
             "Could not reach the license server. Check your internet connection.")
 
 
-def activate_key(server_url: str, key: str,
-                 path: str = LICENSE_PATH) -> tuple[bool, str]:
-    """Activate a key on this machine. Saves the license on success."""
+def activate_key(server_url: str, key: str, conn) -> tuple[bool, str]:
+    """Activate a key on this machine. Only the key itself is stored,
+    in the database; the plan and expiry always come from the server."""
     key = (key or "").strip().upper()
     if not key:
         return False, "Enter a license key."
@@ -121,15 +98,7 @@ def activate_key(server_url: str, key: str,
         return False, str(e)
     if not data.get("valid"):
         return False, data.get("error") or "Activation failed."
-    now = datetime.now(timezone.utc)
-    save_license({
-        "key": key,
-        "plan": data.get("plan"),
-        "expires_at": data.get("expires_at"),
-        "max_machines": data.get("max_machines"),
-        "machines_used": data.get("machines_used"),
-        "last_check": _fmt_dt(now),
-    }, path)
+    save_key(conn, key)
     return True, _activated_message(data)
 
 
@@ -151,86 +120,48 @@ def _valid_message(data: dict) -> str:
     return f"License valid ({data.get('plan')}). No expiry date."
 
 
-def deactivate_key(server_url: str, path: str = LICENSE_PATH) -> tuple[bool, str]:
+def deactivate_key(server_url: str, conn) -> tuple[bool, str]:
     """Free this machine's slot on the server and forget the key."""
-    stored = load_license(path)
-    if not stored:
+    key = load_key(conn)
+    if not key:
         return False, "No license is active on this machine."
     try:
         _api_call(server_url, "deactivate.php",
-                  {"key": stored["key"], "hwid": machine_id()})
+                  {"key": key, "hwid": machine_id()})
     except LicenseNetworkError as e:
         return False, str(e)
-    clear_license(path)
+    clear_key(conn)
     return True, "License deactivated on this machine."
 
 
-def evaluate_offline(stored: dict | None, now: datetime) -> tuple[str, str]:
-    """Decide from the stored license alone (no internet). Pure
-    function, so the rules are unit tested without a server."""
-    if not stored:
-        return NEED_ACTIVATION, "Enter a license key to use this app."
-    expires = _parse_dt(stored.get("expires_at"))
-    if expires is not None and now > expires:
-        return NEED_ACTIVATION, (
-            f"Your license expired on {str(stored.get('expires_at'))[:10]}. "
-            "Enter a new key to continue.")
-    last = _parse_dt(stored.get("last_check"))
-    if last is not None and now < last:
-        return NEED_ACTIVATION, (
-            "Your computer clock was moved backwards. Connect to the "
-            "internet so the license can be checked again.")
-    if last is None:
-        return NEED_ACTIVATION, (
-            "Your license has never been checked online. Connect to the "
-            "internet so the license can be checked.")
-    if now - last > timedelta(days=LICENSE_OFFLINE_GRACE_DAYS):
-        return NEED_ACTIVATION, (
-            f"No internet for over {LICENSE_OFFLINE_GRACE_DAYS} days. "
-            "Connect to the internet so the license can be checked again.")
-    left = LICENSE_OFFLINE_GRACE_DAYS - (now - last).days
-    return OK, f"Offline mode: license last checked {left} day(s) ago."
-
-
-def gate_status(server_url: str, now: datetime | None = None,
-                path: str = LICENSE_PATH) -> tuple[str, str]:
+def gate_status(server_url: str, conn) -> tuple[str, str]:
     """Run on launch. Returns (OK, message) when the app may start,
     (DISABLED, message) when no server URL is configured, and
-    (NEED_ACTIVATION, message) when the license window must open."""
+    (NEED_ACTIVATION, message) when the license window must open.
+    The plan and expiry are fetched from the server every time;
+    nothing about them is stored on this machine."""
     if not (server_url or "").strip():
         return DISABLED, "No license server is configured."
-    now = now or datetime.now(timezone.utc)
-    stored = load_license(path)
-    if not stored:
+    key = load_key(conn)
+    if not key:
         return NEED_ACTIVATION, "Enter a license key to use this app."
     try:
         data = _api_call(server_url, "check.php",
-                         {"key": stored["key"], "hwid": machine_id()})
-    except LicenseNetworkError:
-        return evaluate_offline(stored, now)
+                         {"key": key, "hwid": machine_id()})
+    except LicenseNetworkError as e:
+        return NEED_ACTIVATION, (
+            str(e) + " The license is checked online on every launch, "
+            "so the app needs internet to open.")
     if not data.get("valid"):
         return NEED_ACTIVATION, data.get("error") or "License is not valid."
-    stored.update({
-        "plan": data.get("plan"),
-        "expires_at": data.get("expires_at"),
-        "max_machines": data.get("max_machines"),
-        "machines_used": data.get("machines_used"),
-        "last_check": _fmt_dt(now),
-    })
-    try:
-        save_license(stored, path)
-    except Exception:
-        pass
     return OK, _valid_message(data)
 
 
-def license_summary(path: str = LICENSE_PATH) -> str:
-    """One line for the Settings page, or empty when unlicensed."""
-    stored = load_license(path)
-    if not stored:
+def license_summary(conn) -> str:
+    """One line for the Settings page, or empty when unlicensed.
+    Only the key itself is shown, masked; the plan and expiry live
+    on the server."""
+    key = load_key(conn)
+    if not key:
         return "No license key is active on this machine."
-    expires = stored.get("expires_at")
-    plan = stored.get("plan") or "unknown plan"
-    if expires:
-        return f"License: {plan}, expires {str(expires)[:10]}."
-    return f"License: {plan}, no expiry date."
+    return f"License key: {key[:4]}...{key[-4:]} (plan and expiry are checked online on every launch)."

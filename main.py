@@ -22,10 +22,10 @@ def main():
     # server URL configured (development) it is skipped entirely.
     from app import licensing as lic_mod  # noqa: E402
     from app.config import LICENSE_SERVER_URL  # noqa: E402
-    status, message = lic_mod.gate_status(LICENSE_SERVER_URL)
+    status, message = lic_mod.gate_status(LICENSE_SERVER_URL, conn)
     if status == lic_mod.NEED_ACTIVATION:
         from app.ui.license_window import show_license_window  # noqa: E402
-        if not show_license_window(root, LICENSE_SERVER_URL, message):
+        if not show_license_window(root, LICENSE_SERVER_URL, message, conn):
             root.destroy()
             return
     # 24-hour session: a valid saved login skips the login form
