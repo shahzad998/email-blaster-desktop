@@ -5,13 +5,13 @@
 */
 CREATE DATABASE IF NOT EXISTS Email_blaster_license
   CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-USE email_blaster_license;
+USE Email_blaster_license;
 
 CREATE TABLE IF NOT EXISTS licenses (
     id INT AUTO_INCREMENT PRIMARY KEY,
     key_hash CHAR(64) NOT NULL UNIQUE,
     customer_email VARCHAR(190) NOT NULL,
-    plan ENUM('monthly', 'yearly', 'lifetime') NOT NULL DEFAULT 'monthly',
+    plan ENUM('monthly', '3months', '6months', 'yearly', 'lifetime') NOT NULL DEFAULT 'monthly',
     max_machines TINYINT UNSIGNED NOT NULL DEFAULT 1,
     expires_at DATETIME NULL,
     status ENUM('active', 'revoked') NOT NULL DEFAULT 'active',
@@ -20,6 +20,12 @@ CREATE TABLE IF NOT EXISTS licenses (
         ON UPDATE CURRENT_TIMESTAMP,
     INDEX idx_customer_email (customer_email)
 ) ENGINE=InnoDB;
+
+/* Existing installs: add the 3 and 6 month plans to old tables.
+   Safe to run on every import. */
+ALTER TABLE licenses MODIFY plan
+    ENUM('monthly', '3months', '6months', 'yearly', 'lifetime')
+    NOT NULL DEFAULT 'monthly';
 
 CREATE TABLE IF NOT EXISTS activations (
     id INT AUTO_INCREMENT PRIMARY KEY,

@@ -5,7 +5,7 @@
 return [
     /* MySQL connection (XAMPP defaults: user root, empty password). */
     'db_host' => 'localhost',
-    'db_name' => 'email_blaster_license',
+    'db_name' => 'Email_blaster_license',
     'db_user' => 'root',
     'db_pass' => '',
 

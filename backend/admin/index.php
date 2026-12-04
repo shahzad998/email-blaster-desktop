@@ -80,6 +80,8 @@ input, select { padding: 7px; border: 1px solid #d1d5db; border-radius: 5px; }
 <input type="email" name="customer_email" placeholder="Customer email" required style="width: 260px">
 <select name="plan">
 <option value="monthly">Monthly (30 days)</option>
+<option value="3months">3 Months (90 days)</option>
+<option value="6months">6 Months (180 days)</option>
 <option value="yearly">Yearly (365 days)</option>
 <option value="lifetime">Lifetime (no expiry)</option>
 </select>

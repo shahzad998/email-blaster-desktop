@@ -7,7 +7,7 @@ app asks the server on launch and caches the answer for offline use.
 
 ## Files
 
-- `database.sql` — schema: `licenses` and `activations` tables
+- `database.sql` — schema: `licenses`, `activations` and `admin_users` tables
 - `config.example.php` — copy to `config.php` and fill in
 - `includes/db.php`, `includes/helpers.php` — shared code
 - `api/activate.php` — first activation of a key on a machine
@@ -26,7 +26,7 @@ app asks the server on launch and caches the answer for offline use.
 2. Start Apache and MySQL in the XAMPP Control Panel.
 3. Open phpMyAdmin (`http://localhost/phpmyadmin`), Import tab,
    choose `database.sql`, Go. This creates the
-   `email_blaster_license` database.
+   `Email_blaster_license` database.
 4. Copy `config.example.php` to `config.php`. XAMPP MySQL defaults
    (user `root`, empty password) already match.
 5. Open `http://localhost/email-blaster-license/admin/`. The first
@@ -37,6 +37,28 @@ app asks the server on launch and caches the answer for offline use.
    NewPassword` from inside the backend folder.
 6. Create the first license and save the key it shows (it is shown
    only once, keys are stored hashed).
+
+## Updating an existing database
+
+If the database already exists, re-importing `database.sql` is safe
+(it only creates what is missing), but you can also run just these
+two queries instead. In phpMyAdmin, open the
+`Email_blaster_license` database first, then the SQL tab, and paste:
+
+```sql
+CREATE TABLE IF NOT EXISTS admin_users (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    password_hash VARCHAR(255) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+
+ALTER TABLE licenses MODIFY plan
+    ENUM('monthly', '3months', '6months', 'yearly', 'lifetime')
+    NOT NULL DEFAULT 'monthly';
+```
+
+The first query adds the admin account table (first-run setup).
+The second adds the 3 and 6 month plans to old license tables.
 
 ## API contract (for the desktop app)
 

@@ -6,8 +6,8 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .. import auth, services as svc
-from ..config import load_settings, save_settings
+from .. import auth, licensing as lic_mod, services as svc
+from ..config import LICENSE_SERVER_URL, load_settings, save_settings
 from ..smtp_sender import SmtpPool
 from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
                       selected_ids, warn)
@@ -431,6 +431,13 @@ class SettingsPage(ttk.Frame):
         self.reg_var = tk.BooleanVar(value=bool(cfg.get("allow_registration")))
         ttk.Checkbutton(content, text="Allow open self-registration",
                         variable=self.reg_var).pack(anchor="w", pady=10)
+        ttk.Label(content, text="License", font=("Segoe UI", 14, "bold")).pack(
+            anchor="w", pady=(16, 4))
+        self.license_status_var = tk.StringVar(value=lic_mod.license_summary())
+        ttk.Label(content, textvariable=self.license_status_var,
+                  wraplength=700, justify="left").pack(anchor="w", pady=(0, 6))
+        ttk.Button(content, text="Deactivate license on this machine",
+                   command=self.deactivate_license).pack(anchor="w", pady=(0, 10))
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(
             window, width=event.width))
         canvas.bind("<MouseWheel>", lambda event: self._scroll(canvas, event))
@@ -446,7 +453,18 @@ class SettingsPage(ttk.Frame):
         return "break"
 
     def refresh(self):
-        pass
+        if hasattr(self, "license_status_var"):
+            self.license_status_var.set(lic_mod.license_summary())
+
+    def deactivate_license(self):
+        if not LICENSE_SERVER_URL:
+            error(self, "No license server is configured.")
+            return
+        if not confirm(self, "Deactivate the license on this machine? You will need the key again to use the app here."):
+            return
+        ok, msg = lic_mod.deactivate_key(LICENSE_SERVER_URL)
+        (info if ok else error)(self, msg)
+        self.refresh()
 
     def save(self):
         cfg = load_settings()

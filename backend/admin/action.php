@@ -26,10 +26,11 @@ try {
             header('Location: index.php');
             exit;
         }
-        if (!in_array($plan, ['monthly', 'yearly', 'lifetime'], true)) {
+        $plan_days = ['monthly' => 30, '3months' => 90, '6months' => 180, 'yearly' => 365];
+        if (!array_key_exists($plan, $plan_days) && $plan !== 'lifetime') {
             $plan = 'monthly';
         }
-        $days = $plan === 'monthly' ? 30 : ($plan === 'yearly' ? 365 : null);
+        $days = $plan === 'lifetime' ? null : $plan_days[$plan];
         $expires = $days ? date('Y-m-d H:i:s', strtotime('+' . $days . ' days')) : null;
         $key = generate_license_key();
         $pdo->prepare('INSERT INTO licenses (key_hash, customer_email, plan, max_machines, expires_at) VALUES (?, ?, ?, ?, ?)')

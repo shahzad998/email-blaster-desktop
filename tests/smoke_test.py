@@ -16,11 +16,12 @@ import tkinter as tk
 import types
 import unittest
 import zipfile
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app import auth, services as svc  # noqa: E402
+from app import auth, licensing as lic_mod, services as svc  # noqa: E402
 from app.csv_import import (analyze_csv, analyze_file, commit_rows,
                             custom_vars_text, parse_custom_vars_text)  # noqa: E402
 from app.spreadsheet import read_rows, write_xlsx  # noqa: E402
@@ -3049,6 +3050,137 @@ class CustomVariablesTest(unittest.TestCase):
         self.assertEqual(by_to["b@example.com"]["Subject"], "Template subject Bilal")
         self.assertIn("Template body Bilal",
                       by_to["b@example.com"].get_body(("html",)).get_content())
+
+
+class LicensingTest(unittest.TestCase):
+    """License gate: machine fingerprint, offline grace, activation
+    and server checks, all without a real server (urlopen is stubbed)."""
+
+    NOW = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    URL = "http://localhost/license/api"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, ".license.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _stored(self, days_since_check=1, expires="2030-01-01 00:00:00"):
+        last = (self.NOW - timedelta(days=days_since_check)).strftime("%Y-%m-%d %H:%M:%S")
+        return {"key": "EB-AAAA-BBBB-CCCC-DDDD", "plan": "monthly",
+                "expires_at": expires, "last_check": last}
+
+    def _fake_response(self, payload):
+        resp = mock.MagicMock()
+        resp.read.return_value = json.dumps(payload).encode()
+        resp.__enter__.return_value = resp
+        return resp
+
+    def test_machine_id_is_stable(self):
+        first = lic_mod.machine_id()
+        self.assertEqual(first, lic_mod.machine_id())
+        self.assertRegex(first, r"^[0-9a-f]{64}$")
+
+    def test_evaluate_offline_rules(self):
+        self.assertEqual(lic_mod.evaluate_offline(None, self.NOW)[0],
+                         lic_mod.NEED_ACTIVATION)
+        self.assertEqual(lic_mod.evaluate_offline(
+            self._stored(expires="2026-12-01 00:00:00"), self.NOW)[0],
+            lic_mod.NEED_ACTIVATION)
+        self.assertEqual(lic_mod.evaluate_offline(self._stored(1), self.NOW)[0],
+                         lic_mod.OK)
+        self.assertEqual(lic_mod.evaluate_offline(self._stored(8), self.NOW)[0],
+                         lic_mod.NEED_ACTIVATION)
+        future = dict(self._stored(1))
+        future["last_check"] = "2026-12-05 12:00:00"
+        self.assertEqual(lic_mod.evaluate_offline(future, self.NOW)[0],
+                         lic_mod.NEED_ACTIVATION)
+        no_check = {"key": "EB-AAAA-BBBB-CCCC-DDDD", "plan": "monthly",
+                    "expires_at": "2030-01-01 00:00:00"}
+        self.assertEqual(lic_mod.evaluate_offline(no_check, self.NOW)[0],
+                         lic_mod.NEED_ACTIVATION)
+
+    def test_activate_key_success_saves_license(self):
+        payload = {"valid": True, "plan": "monthly",
+                   "expires_at": "2027-01-04 12:00:00", "days_left": 30,
+                   "max_machines": 1, "machines_used": 1}
+        with mock.patch("app.licensing.urlopen",
+                        return_value=self._fake_response(payload)) as call:
+            ok, msg = lic_mod.activate_key(self.URL, "eb-aaaa-bbbb-cccc-dddd",
+                                           path=self.path)
+        self.assertTrue(ok, msg)
+        self.assertIn("2027-01-04", msg)
+        self.assertIn("activate.php", call.call_args[0][0].full_url)
+        saved = lic_mod.load_license(self.path)
+        self.assertEqual(saved["key"], "EB-AAAA-BBBB-CCCC-DDDD")
+        self.assertEqual(saved["plan"], "monthly")
+        self.assertEqual(saved["expires_at"], "2027-01-04 12:00:00")
+
+    def test_activate_key_invalid(self):
+        payload = {"valid": False, "error": "Invalid license key."}
+        with mock.patch("app.licensing.urlopen",
+                        return_value=self._fake_response(payload)):
+            ok, msg = lic_mod.activate_key(self.URL, "EB-WRONG", path=self.path)
+        self.assertFalse(ok)
+        self.assertEqual(msg, "Invalid license key.")
+        self.assertIsNone(lic_mod.load_license(self.path))
+
+    def test_activate_key_offline(self):
+        from urllib.error import URLError
+        with mock.patch("app.licensing.urlopen", side_effect=URLError("nope")):
+            ok, msg = lic_mod.activate_key(self.URL, "EB-AAAA", path=self.path)
+        self.assertFalse(ok)
+        self.assertIn("Could not reach", msg)
+
+    def test_gate_status_online_ok(self):
+        lic_mod.save_license(self._stored(1), self.path)
+        payload = {"valid": True, "plan": "monthly",
+                   "expires_at": "2030-01-01 00:00:00", "days_left": 400,
+                   "max_machines": 1, "machines_used": 1}
+        with mock.patch("app.licensing.urlopen",
+                        return_value=self._fake_response(payload)):
+            status, msg = lic_mod.gate_status(self.URL, now=self.NOW, path=self.path)
+        self.assertEqual(status, lic_mod.OK)
+        self.assertIn("2030-01-01", msg)
+        saved = lic_mod.load_license(self.path)
+        self.assertEqual(saved["last_check"], "2026-12-04 12:00:00")
+
+    def test_gate_status_offline_grace(self):
+        from urllib.error import URLError
+        lic_mod.save_license(self._stored(1), self.path)
+        with mock.patch("app.licensing.urlopen", side_effect=URLError("nope")):
+            status, _msg = lic_mod.gate_status(self.URL, now=self.NOW, path=self.path)
+        self.assertEqual(status, lic_mod.OK)
+
+    def test_gate_status_offline_stale(self):
+        from urllib.error import URLError
+        lic_mod.save_license(self._stored(8), self.path)
+        with mock.patch("app.licensing.urlopen", side_effect=URLError("nope")):
+            status, msg = lic_mod.gate_status(self.URL, now=self.NOW, path=self.path)
+        self.assertEqual(status, lic_mod.NEED_ACTIVATION)
+        self.assertIn("7 days", msg)
+
+    def test_gate_status_disabled_without_url(self):
+        status, _msg = lic_mod.gate_status("", now=self.NOW, path=self.path)
+        self.assertEqual(status, lic_mod.DISABLED)
+
+    def test_gate_status_server_says_expired(self):
+        lic_mod.save_license(self._stored(1), self.path)
+        payload = {"valid": False, "error": "This license expired on 2026-12-01 00:00:00."}
+        with mock.patch("app.licensing.urlopen",
+                        return_value=self._fake_response(payload)):
+            status, msg = lic_mod.gate_status(self.URL, now=self.NOW, path=self.path)
+        self.assertEqual(status, lic_mod.NEED_ACTIVATION)
+        self.assertIn("expired", msg)
+
+    def test_deactivate_key(self):
+        lic_mod.save_license(self._stored(1), self.path)
+        with mock.patch("app.licensing.urlopen",
+                        return_value=self._fake_response({"ok": True})):
+            ok, msg = lic_mod.deactivate_key(self.URL, path=self.path)
+        self.assertTrue(ok, msg)
+        self.assertIsNone(lic_mod.load_license(self.path))
 
 
 if __name__ == "__main__":

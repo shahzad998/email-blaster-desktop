@@ -21,6 +21,19 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
+## License
+
+This is a paid app. Before building the exe you sell, set
+`LICENSE_SERVER_URL` in `app/config.py` to your license server (see
+`backend/README.md`), for example
+`https://licenses.example.com/api`. On first run the app asks for a
+license key and activates it on that machine. The server checks the
+key on every launch; without internet the app keeps working for 7
+days after the last successful check. Leave the URL empty only for
+development: then no license is needed at all. The license state
+lives in `.license.json` next to the exe; Settings shows the plan
+and expiry and can deactivate the license on that machine.
+
 ## Workflow
 
 1. First run: create an account. The first account is the admin.
