@@ -154,7 +154,8 @@ def create_contact(conn, user_id, email, first_name=None, last_name=None,
                    status="subscribed", custom_data=None, list_id=None,
                    new_list_name=None):
     """Web: POST /api/contacts/create.php (ContactController::create).
-    - custom_data keys must be variable1..variable10, each <= 1000 chars.
+    - custom_data keys are any valid variable name (letters, numbers
+      and underscores, starting with a letter), each <= 1000 chars.
     - first/last names are trimmed to 100 chars.
     - status is NOT a web create field: a suppressed email is created
       unsubscribed, otherwise subscribed (ContactService::create).
@@ -171,11 +172,11 @@ def create_contact(conn, user_id, email, first_name=None, last_name=None,
     last_name = (last_name or "").strip()[:100] or None
     custom = {}
     for key, value in (custom_data or {}).items():
-        if not re.match(r"^variable(?:10|[1-9])$", str(key)):
-            return False, "Personalization variables must be variable1 through variable10.", None
+        if not re.match(r"^[a-z_][a-z0-9_]*$", str(key)):
+            return False, "Variable names must start with a letter and contain only letters, numbers and underscores.", None
         # Web coerces scalar values to strings; only non-scalars are rejected.
         if value is None or isinstance(value, (dict, list)):
-            return False, "Personalization variables must be variable1 through variable10.", None
+            return False, "Variable values must be text.", None
         value = str(value).strip()
         if len(value) > 1000:
             return False, "Each personalization variable must be at most 1000 characters.", None
@@ -228,6 +229,22 @@ def create_contact(conn, user_id, email, first_name=None, last_name=None,
     return True, "Contact created.", contact_id
 
 
+def known_variables(conn, user_id) -> list[str]:
+    """Distinct custom variable names across the user's contacts, for
+    the {{variable}} hints in the template and campaign forms."""
+    keys = set()
+    for (raw,) in conn.execute(
+            "SELECT custom_data FROM contacts WHERE user_id=? AND custom_data IS NOT NULL",
+            (user_id,)):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            keys.update(str(k) for k in data)
+    return sorted(keys)
+
+
 def update_contact(conn, user_id, contact_id, **fields):
     """Web: POST /api/contacts/update.php — email is NOT editable (the
     web edit form disables it); only first_name (<=100), last_name
@@ -245,13 +262,17 @@ def update_contact(conn, user_id, contact_id, **fields):
                  if "first_name" in fields else contact["first_name"])
     new_last = ((fields["last_name"] or "").strip()[:100] or None
                 if "last_name" in fields else contact["last_name"])
+    new_custom = contact["custom_data"]
+    if "custom_data" in fields:
+        data = fields["custom_data"]
+        new_custom = json.dumps(data) if data else None
     if (new_first == contact["first_name"] and new_last == contact["last_name"]
-            and status == old_status):
+            and status == old_status and new_custom == contact["custom_data"]):
         return True, "No changes were made."
     conn.execute(
-        "UPDATE contacts SET first_name=?, last_name=?, status=?,"
+        "UPDATE contacts SET first_name=?, last_name=?, status=?, custom_data=?,"
         " updated_at=CURRENT_TIMESTAMP WHERE id=?",
-        (new_first, new_last, status, contact_id))
+        (new_first, new_last, status, new_custom, contact_id))
     # ContactService::update keeps status <-> unsubscribe_list in sync both ways.
     if status in ("unsubscribed", "bounced", "blocked") and old_status == "subscribed":
         conn.execute(
@@ -1001,11 +1022,28 @@ def start_campaign(conn, user_id, campaign_id, smtp_factory=None):
     for index, c in enumerate(eligible):
         custom = c.get("custom_data")
         name = f"{c.get('first_name') or ''} {c.get('last_name') or ''}".strip()
+        # A contact's own email_body / email_subject wins over the
+        # rotating template: it is stored as this recipient's override,
+        # so the worker sends the file's body for that recipient and
+        # the random template for everyone else.
+        subject_override = html_override = None
+        if custom:
+            try:
+                data = json.loads(custom) if isinstance(custom, str) else custom
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                if (data.get("email_subject") or "").strip():
+                    subject_override = data["email_subject"].strip()
+                if (data.get("email_body") or "").strip():
+                    html_override = data["email_body"].strip()
         cur = conn.execute(
             "INSERT INTO campaign_recipients (campaign_id, contact_id,"
-            " email_snapshot, name_snapshot, custom_data_snapshot)"
-            " VALUES (?,?,?,?,?)",
-            (campaign_id, c["id"], c["email"], name or None, custom))
+            " email_snapshot, name_snapshot, custom_data_snapshot,"
+            " subject_override, html_body_override)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (campaign_id, c["id"], c["email"], name or None, custom,
+             subject_override, html_override))
         recipient_ids.append(cur.lastrowid)
         wave = index // jobs_per_interval
         within = index % jobs_per_interval
@@ -1231,8 +1269,7 @@ def test_send(conn, user_id, campaign_id, to_email, smtp_factory=None):
         if contact is not None:
             sample = variables_for_contact(contact)
     sample = {k: v for k, v in sample.items()
-              if k in ("first_name", "last_name", "email")
-              or re.match(r"^variable(?:10|[1-9])$", k)}
+              if re.match(r"^[a-z_][a-z0-9_]*$", k)}
     sample["email"] = to_email
     ok, _sid, err = pool.send_email(
         camp.get("sender_name") or "", camp.get("sender_email") or "",

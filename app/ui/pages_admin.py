@@ -473,54 +473,6 @@ class SettingsPage(ttk.Frame):
         info(self, "Settings saved. They apply to the next worker batch.")
 
 
-class StatusPage(ttk.Frame):
-    """Web public/status.php — diagnostics: Python version, DB connectivity
-    and table count, storage writability, settings/key files. Web shows it
-    without login; here it lives in the sidebar for convenience."""
-
-    def __init__(self, parent, app):
-        super().__init__(parent)
-        self.app = app
-        ttk.Label(self, text="Status", font=("Segoe UI", 16, "bold")).pack(anchor="w", pady=(4, 12))
-        self.text = tk.Text(self, wrap="word", height=22, width=95)
-        self.text.pack(fill="both", expand=True)
-        ttk.Button(self, text="Refresh", command=self.refresh).pack(anchor="w", pady=6)
-
-    def refresh(self):
-        import os
-        import platform
-        import sqlite3
-        import sys
-
-        from ..config import ATTACHMENTS_DIR, BASE_DIR, DB_PATH, SETTINGS_PATH
-        lines = []
-        lines.append(f"Python {sys.version.split()[0]} (web status.php checks PHP version)")
-        lines.append(f"Platform: {platform.system()} {platform.release()}")
-        try:
-            conn = sqlite3.connect(DB_PATH)
-            count = conn.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
-                " AND name NOT LIKE 'sqlite_%'").fetchone()[0]
-            tables = [r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-                " AND name NOT LIKE 'sqlite_%' ORDER BY name")]
-            conn.close()
-            lines.append(f"Database: OK — {DB_PATH} ({count} tables: {', '.join(tables)})")
-        except Exception as exc:
-            lines.append(f"Database: ERROR — {exc}")
-        lines.append(f"Storage (attachments dir): "
-                     f"{'writable' if os.access(ATTACHMENTS_DIR, os.W_OK) else 'NOT writable'} — {ATTACHMENTS_DIR}")
-        lines.append(f"Settings file: {'present' if os.path.exists(SETTINGS_PATH) else 'missing (defaults in use)'} — {SETTINGS_PATH}")
-        key_path = os.path.join(BASE_DIR, ".smtp_key")
-        lines.append(f"SMTP key file: {'present' if os.path.exists(key_path) else 'not created yet (created when the first SMTP password is saved)'}")
-        lines.append(f"Worker: {'running' if getattr(self.app, 'worker', None) and self.app.worker.is_alive() else 'stopped'}")
-        lines.append(f"Signed in: {self.app.user['name']} ({self.app.user['email']}, {self.app.user['role']})")
-        self.text.config(state="normal")
-        self.text.delete("1.0", "end")
-        self.text.insert("1.0", "\n".join(lines))
-        self.text.config(state="disabled")
-
-
 class AnalyticsPage(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)

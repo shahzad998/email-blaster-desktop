@@ -29,7 +29,11 @@ python main.py
 3. SMTP Servers: add your sending servers. With no preferred server, a
    campaign uses all active servers in rotation.
 4. Contacts: add contacts or import a CSV or Excel (.xlsx) file, and
-   organise them into lists. Export works in both formats too.
+   organise them into lists. Export works in both formats too. Any
+   extra column in the file becomes a variable ({{name}}) you can use
+   in templates and campaigns; an email_body column sets that
+   contact's own mail body, and email_subject sets its own subject.
+   Otherwise the campaign uses the rotating template.
 5. Templates: create reusable mail templates.
 6. Campaigns: create a campaign, pick a list, write the subject and body,
    then press Start Campaign. Use Rotate templates to let each mail

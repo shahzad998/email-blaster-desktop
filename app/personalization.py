@@ -2,7 +2,8 @@
 
 Safe substitution only: never evaluates content, missing variables
 render as empty string. Tokens: {{first_name}} {{last_name}} {{email}}
-plus any {{var1}}..{{var10}} custom-data keys from CSV import.
+plus any custom-data key from the contact ({{variable1}}..{{variable10}}
+from old files, or any user-defined name such as {{email_body}}).
 """
 from __future__ import annotations
 

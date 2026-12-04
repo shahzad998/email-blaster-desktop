@@ -533,16 +533,22 @@ class CampaignsPage(ttk.Frame):
                 if match else auto_label)
         else:
             initial["smtp_server"] = auto_label
+        known = svc.known_variables(self.app.conn, self.app.user["id"])
+        shown = known[:8]
+        tokens = " ".join("{{" + k + "}}" for k in
+                          ["first_name", "last_name", "email"] + shown)
+        if len(known) > 8:
+            tokens += " …"
         dlg = FormDialog(self, "Campaign", [
             ("name", "Name", "text", None),
-            ("subject", "Subject (supports {{first_name}} {{last_name}} {{email}} {{variable1}}–{{variable10}})", "text", None),
+            ("subject", f"Subject (variables: {tokens})", "text", None),
             ("sender_name", "Sender name (display name — the email address always comes from the SMTP server)", "text", None),
             ("list", "Recipient list", "combo", list_names),
             ("smtp_server", "SMTP server (optional — Automatic: all active servers)", "combo", server_names),
             ("template", "Load from template (optional)", "combo", tpl_names),
             ("send_interval_seconds", "Send interval (seconds, min 30 — web default 30)", "text", None),
             ("batch_size", "Batch size (per SMTP, 1–200 — web default 1)", "text", None),
-            ("html_body", "HTML body", "multiline", None),
+            ("html_body", f"HTML body (variables: {tokens})", "multiline", None),
             ("plain_text_body", "Plain-text body", "multiline", None),
         ], initial, self.app.pal)
         if not dlg.result:

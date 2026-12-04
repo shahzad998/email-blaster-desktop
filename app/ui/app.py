@@ -2,7 +2,7 @@
 
 The sidebar lists the pages in the web order (Dashboard, Campaign
 Workspace, Contacts, Contact Lists, Email Templates, Analytics, SMTP
-Backup / Contribute SMTP, SMTP Servers, Users, Settings, Status) with
+Backup / Contribute SMTP, SMTP Servers, Users, Settings) with
 no section headings and no focus border on the selected item. The
 worker thread starts on login and stops on exit.
 """
@@ -17,7 +17,7 @@ from ..database import connect, init_db
 from ..queue_worker import QueueWorker
 from .helpers import style_for
 from .pages_admin import (AnalyticsPage, SettingsPage, SmtpBackupPage,
-                          SmtpServersPage, StatusPage, UsersPage)
+                          SmtpServersPage, UsersPage)
 from .pages_audience import ContactListsPage, ContactsPage, TemplatesPage
 from .pages_campaigns import CampaignsPage, DashboardPage
 from .theme import palette
@@ -65,7 +65,6 @@ class App:
             ("Content", [("templates", "Email Templates", TemplatesPage)]),
             ("Insights", [("analytics", "Analytics", AnalyticsPage)]),
             ("Administration", self._admin_items()),
-            ("System", [("status", "Status", StatusPage)]),
         ]
         for group_index, (group, items) in enumerate(groups):
             if not items:

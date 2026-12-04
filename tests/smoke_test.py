@@ -21,7 +21,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import auth, services as svc  # noqa: E402
-from app.csv_import import analyze_csv, analyze_file, commit_rows  # noqa: E402
+from app.csv_import import (analyze_csv, analyze_file, commit_rows,
+                            custom_vars_text, parse_custom_vars_text)  # noqa: E402
 from app.spreadsheet import read_rows, write_xlsx  # noqa: E402
 from app.database import SCHEMA, connect, init_db, TABLES  # noqa: E402
 from app.personalization import render, variables_for_contact  # noqa: E402
@@ -1758,7 +1759,7 @@ class SidebarTest(unittest.TestCase):
     def test_all_pages_still_listed_in_web_order(self):
         self.assertEqual(list(self.app.buttons), [
             "dashboard", "campaigns", "contacts", "lists", "templates",
-            "analytics", "smtp_backup", "smtp", "users", "settings", "status"])
+            "analytics", "smtp_backup", "smtp", "users", "settings"])
 
     def test_selected_item_takes_no_focus_and_shows_no_border(self):
         for btn in self.app.buttons.values():
@@ -1815,7 +1816,7 @@ class PageLayoutTest(unittest.TestCase):
 
         for key in ("dashboard", "campaigns", "contacts", "lists",
                     "templates", "analytics", "smtp_backup", "smtp",
-                    "users", "settings", "status"):
+                    "users", "settings"):
             self.app.show_page(key)
             self.root.update_idletasks()
             self.root.update()
@@ -2908,6 +2909,146 @@ class SpreadsheetTest(unittest.TestCase):
         with open(path) as f:
             self.assertEqual(f.readline().strip(),
                              "email,first_name,last_name,status,created_at")
+
+
+class CustomVariablesTest(unittest.TestCase):
+    """User-defined variables: any file column becomes a {{variable}};
+    email_body / email_subject become that recipient's own mail."""
+
+    def setUp(self):
+        FakeSMTP.sent = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "test.db")
+        self.conn = connect(self.db)
+        init_db(self.conn)
+        self.user = make_user(self.conn)
+        self.uid = self.user["id"]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_import_accepts_any_column(self):
+        path = os.path.join(self.tmp.name, "contacts.csv")
+        with open(path, "w") as f:
+            f.write("email,first_name,Email Body,city,var1\n"
+                    "sara@example.com,Sara,Hi Sara 50 off,Lahore,VIP\n")
+        result = analyze_file(path, self.uid, self.conn)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["valid_count"], 1)
+        data = json.loads(result["valid_rows"][0]["custom_data"])
+        self.assertEqual(data, {"email_body": "Hi Sara 50 off",
+                                "city": "Lahore", "variable1": "VIP"})
+        self.assertEqual(result["custom_keys"],
+                         ["city", "email_body", "variable1"])
+
+    def test_xlsx_import_custom_vars(self):
+        path = os.path.join(self.tmp.name, "contacts.xlsx")
+        write_xlsx(path, ["email", "Discount-Code", "email_subject"], [
+            ["sara@example.com", "SAVE20", "Special for Sara"],
+        ])
+        result = analyze_file(path, self.uid, self.conn)
+        self.assertTrue(result["ok"], result)
+        data = json.loads(result["valid_rows"][0]["custom_data"])
+        self.assertEqual(data, {"discount_code": "SAVE20",
+                                "email_subject": "Special for Sara"})
+
+    def test_parse_custom_vars_text(self):
+        self.assertEqual(parse_custom_vars_text(
+            "email_body=Hi Sara\nbad line\ncity = Lahore \nempty=\n"),
+            {"email_body": "Hi Sara", "city": "Lahore"})
+        self.assertEqual(custom_vars_text({"email_body": "Hi", "city": "Lahore"}),
+                         "email_body=Hi\ncity=Lahore")
+        self.assertEqual(custom_vars_text('{"a": "1"}'), "a=1")
+
+    def test_update_contact_custom_vars(self):
+        ok, _, cid = svc.create_contact(self.conn, self.uid,
+                                        "sara@example.com", "Sara", "Ahmed")
+        self.assertTrue(ok)
+        ok, msg = svc.update_contact(self.conn, self.uid, cid,
+                                     custom_data={"email_body": "Hi Sara",
+                                                  "city": "Lahore"})
+        self.assertTrue(ok, msg)
+        row = self.conn.execute(
+            "SELECT custom_data FROM contacts WHERE id=?", (cid,)).fetchone()
+        self.assertEqual(json.loads(row[0]),
+                         {"email_body": "Hi Sara", "city": "Lahore"})
+        self.assertEqual(svc.known_variables(self.conn, self.uid),
+                         ["city", "email_body"])
+        ok, msg = svc.update_contact(self.conn, self.uid, cid, custom_data=None)
+        self.assertTrue(ok, msg)
+        row = self.conn.execute(
+            "SELECT custom_data FROM contacts WHERE id=?", (cid,)).fetchone()
+        self.assertIsNone(row[0])
+
+    def test_render_uses_custom_variable(self):
+        from app.personalization import render, variables_for_contact
+        contact = {"first_name": "Sara", "last_name": "Ahmed",
+                   "email": "sara@example.com",
+                   "custom_data": json.dumps({"email_body": "Hi Sara, 50% off"})}
+        self.assertEqual(render("Body: {{email_body}}",
+                                variables_for_contact(contact)),
+                         "Body: Hi Sara, 50% off")
+
+    def _smtp(self):
+        ok, msg, sid = svc.create_smtp_server(self.conn, self.user,
+                                              {"label": "S1", "host": "smtp.example.com",
+                                               "port": "587", "encryption": "tls",
+                                               "username": "user", "password": "secret",
+                                               "from_email": "server1@example.com"})
+        self.assertTrue(ok, msg)
+        return sid
+
+    def test_email_body_becomes_override_at_start(self):
+        self._smtp()
+        ok, _, lid = svc.create_contact_list(self.conn, self.uid, "Launch")
+        self.assertTrue(ok)
+        ok, _, cid_a = svc.create_contact(
+            self.conn, self.uid, "a@example.com", "Ali", "Khan",
+            custom_data={"email_body": "<p>File body for Ali</p>",
+                         "email_subject": "File subject for Ali"})
+        self.assertTrue(ok)
+        ok, _, cid_b = svc.create_contact(self.conn, self.uid,
+                                          "b@example.com", "Bilal", "Ahmed")
+        self.assertTrue(ok)
+        svc.add_members(self.conn, self.uid, lid, [cid_a, cid_b])
+        ok, _, tid = svc.create_template(
+            self.conn, self.uid, "Tpl", "Template subject {{first_name}}",
+            "<p>Template body {{first_name}}</p>")
+        self.assertTrue(ok)
+        data = {"name": "Launch", "subject": "Campaign subject",
+                "sender_name": "MailerPro", "sender_email": "",
+                "html_body": "<p>Campaign body</p>",
+                "batch_size": 2, "send_interval_seconds": 30,
+                "contact_list_id": lid}
+        ok, msg, camp_id = svc.create_campaign(self.conn, self.uid, data)
+        self.assertTrue(ok, msg)
+        ok, msg = svc.set_campaign_templates(self.conn, self.uid, camp_id, [tid])
+        self.assertTrue(ok, msg)
+        ok, msg = svc.start_campaign(self.conn, self.uid, camp_id)
+        self.assertTrue(ok, msg)
+        rows = {r[0]: (r[1], r[2]) for r in self.conn.execute(
+            "SELECT email_snapshot, subject_override, html_body_override"
+            " FROM campaign_recipients WHERE campaign_id=?", (camp_id,))}
+        self.assertEqual(rows["a@example.com"],
+                         ("File subject for Ali", "<p>File body for Ali</p>"))
+        self.assertEqual(rows["b@example.com"], (None, None))
+        worker = QueueWorker(self.db, smtp_factory=lambda c, u, p=None: SmtpPool(c, u, p, smtp_class=FakeSMTP))
+        for _ in range(3):
+            if len(FakeSMTP.sent) >= 2:
+                break
+            self.conn.execute("UPDATE email_jobs SET available_at=CURRENT_TIMESTAMP"
+                              " WHERE campaign_id=? AND status='pending'", (camp_id,))
+            self.conn.commit()
+            worker.run_once()
+        self.assertEqual(len(FakeSMTP.sent), 2)
+        by_to = {m["To"]: m for m in FakeSMTP.sent}
+        self.assertEqual(by_to["a@example.com"]["Subject"], "File subject for Ali")
+        self.assertIn("File body for Ali",
+                      by_to["a@example.com"].get_body(("html",)).get_content())
+        self.assertEqual(by_to["b@example.com"]["Subject"], "Template subject Bilal")
+        self.assertIn("Template body Bilal",
+                      by_to["b@example.com"].get_body(("html",)).get_content())
 
 
 if __name__ == "__main__":

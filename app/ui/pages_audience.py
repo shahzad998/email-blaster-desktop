@@ -5,7 +5,8 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from .. import services as svc
-from ..csv_import import analyze_file, commit_rows
+from ..csv_import import (analyze_file, commit_rows, custom_vars_text,
+                          parse_custom_vars_text)
 from ..personalization import render
 from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
                       open_rendered_html_preview, selected_ids, warn)
@@ -14,7 +15,7 @@ from .helpers import (FormDialog, clear_tree, confirm, error, info, make_tree,
 class ContactsPage(ttk.Frame):
     """Web: contacts.php + contacts.js — search/status/list filters,
     25/page pagination, bulk Add-to-list / Delete, Add Contact modal
-    (list picker + create-new-list + variable1..10), CSV import wizard."""
+    (list picker + create-new-list + custom variables), CSV import wizard."""
 
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -151,9 +152,8 @@ class ContactsPage(ttk.Frame):
                   ("first_name", "First name", "text", None),
                   ("last_name", "Last name", "text", None),
                   ("list", "Add to list (optional)", "combo", lists),
-                  ("new_list_name", "New list name (only if '+ Create new list…' chosen)", "text", None)]
-        for i in range(1, 11):
-            fields.append((f"variable{i}", f"Variable {i} (use as {{{{variable{i}}}}})", "text", None))
+                  ("new_list_name", "New list name (only if '+ Create new list…' chosen)", "text", None),
+                  ("custom_vars", "Custom variables (one per line: name=value, e.g. email_body=Hi Sara, 50% off today — use as {{email_body}})", "multiline", None)]
         dlg = FormDialog(self, "Add Contact", fields,
                          {"list": initial_list}, self.app.pal)
         if not dlg.result:
@@ -163,8 +163,7 @@ class ContactsPage(ttk.Frame):
         if err:
             error(self, err)
             return
-        custom = {f"variable{i}": dlg.result[f"variable{i}"].strip()
-                  for i in range(1, 11) if dlg.result[f"variable{i}"].strip()}
+        custom = parse_custom_vars_text(dlg.result["custom_vars"])
         ok, msg, _ = svc.create_contact(self.app.conn, self.app.user["id"],
                                         dlg.result["email"], dlg.result["first_name"],
                                         dlg.result["last_name"],
@@ -207,14 +206,16 @@ class ContactsPage(ttk.Frame):
         dlg = FormDialog(self, f"Edit Contact — {c['email']}", [
             ("first_name", "First name", "text", None),
             ("last_name", "Last name", "text", None),
-            ("status", "Status", "combo", ["subscribed", "unsubscribed", "bounced", "blocked"])],
-            c, self.app.pal)
+            ("status", "Status", "combo", ["subscribed", "unsubscribed", "bounced", "blocked"]),
+            ("custom_vars", "Custom variables (one per line: name=value, e.g. email_body=Hi Sara, 50% off today — use as {{email_body}})", "multiline", None)],
+            {**c, "custom_vars": custom_vars_text(c.get("custom_data"))}, self.app.pal)
         if not dlg.result:
             return
         ok, msg = svc.update_contact(self.app.conn, self.app.user["id"], c["id"],
                                      first_name=dlg.result["first_name"],
                                      last_name=dlg.result["last_name"],
-                                     status=dlg.result["status"])
+                                     status=dlg.result["status"],
+                                     custom_data=parse_custom_vars_text(dlg.result["custom_vars"]) or None)
         (info if ok else error)(self, msg)
         self.refresh()
 
@@ -258,6 +259,12 @@ class ContactsPage(ttk.Frame):
             f"Already in contacts: {result['duplicate_in_db_count']}\n"
             "Only the valid new rows will be created. Suppressed emails are imported as unsubscribed."),
             wraplength=600, justify="left").pack(padx=12, pady=10)
+        keys = result.get("custom_keys") or []
+        if keys:
+            ttk.Label(win, text="Variables found in this file: " +
+                      ", ".join("{{" + k + "}}" for k in keys) +
+                      ". An email_body value becomes that contact's own mail body.",
+                      wraplength=600, justify="left").pack(padx=12, pady=(0, 6))
         sample = result.get("sample_valid") or []
         if sample:
             ttk.Label(win, text="Sample of valid rows (first 10): " +
@@ -509,9 +516,15 @@ class TemplatesPage(ttk.Frame):
                      if x["id"] == ids[0]), None)
 
     def _fields(self, initial=None):
+        known = svc.known_variables(self.app.conn, self.app.user["id"])
+        shown = known[:8]
+        tokens = " ".join("{{" + k + "}}" for k in
+                          ["first_name", "last_name", "email"] + shown)
+        if len(known) > 8:
+            tokens += " …"
         dlg = FormDialog(self, "Template", [
             ("name", "Name", "text", None), ("subject", "Subject", "text", None),
-            ("html_body", "HTML body ({{first_name}} {{last_name}} {{email}} {{var1}}…)", "multiline", None),
+            ("html_body", f"HTML body (variables: {tokens})", "multiline", None),
             ("plain_text_body", "Plain-text body", "multiline", None)],
             initial or {}, self.app.pal)
         return dlg.result

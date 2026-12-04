@@ -3,8 +3,16 @@
 Rules carried over from the web import:
 - file must be .csv or .xlsx, <= 5 MB, <= 20,000 data rows (config)
 - header row must contain an ``email`` column (case-insensitive);
-  optional ``first_name``, ``last_name`` and ``var1``..``var10`` /
-  ``variable1``..``variable10`` columns become custom data
+  optional ``first_name`` and ``last_name`` columns
+- ANY other column becomes a custom variable for that contact, usable
+  as {{name}} in templates and campaign bodies: the header is
+  normalised ("Email Body" -> email_body, "Discount-Code" ->
+  discount_code). Old var1..var10 / variable1..variable10 columns
+  still canonicalise to variable1..variable10.
+- a contact whose custom data has ``email_body`` gets that text as
+  its own mail body at send time; ``email_subject`` likewise sets its
+  own subject. Contacts without them use the rotating template (or
+  the campaign body when no template is attached).
 - email lower-cased; blank / >190 chars / invalid -> invalid row
 - duplicate inside the file -> duplicate_in_file (first wins)
 - duplicate of an existing contact (same user) -> duplicate_in_db
@@ -26,6 +34,43 @@ from .spreadsheet import read_rows
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _VAR_RE = re.compile(r"^(?:var|variable)_?(10|[1-9])$")
 DETAIL_CAP = 200
+
+
+def normalise_var_name(col: str) -> str | None:
+    """Turn a file column header into a usable {{variable}} name:
+    "Email Body" -> email_body, "Discount-Code" -> discount_code.
+    Returns None when the header cannot become a valid name."""
+    name = re.sub(r"[\s\-]+", "_", col.strip().lower())
+    name = re.sub(r"[^a-z0-9_]", "", name)
+    if not name or not re.match(r"^[a-z_]", name):
+        return None
+    return name
+
+
+def parse_custom_vars_text(text: str) -> dict:
+    """Parse the Add/Edit Contact "Custom variables" box: one
+    name=value per line. Bad lines are skipped, not errors."""
+    custom = {}
+    for line in (text or "").splitlines():
+        if "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        key = normalise_var_name(name)
+        if key and value.strip():
+            custom[key] = value.strip()[:1000]
+    return custom
+
+
+def custom_vars_text(custom_data) -> str:
+    """Custom data dict/JSON back to name=value lines for the edit box."""
+    if isinstance(custom_data, str):
+        try:
+            custom_data = json.loads(custom_data)
+        except Exception:
+            return ""
+    if not isinstance(custom_data, dict):
+        return ""
+    return "\n".join(f"{k}={v}" for k, v in custom_data.items())
 
 
 def is_valid_email(email: str) -> bool:
@@ -52,7 +97,20 @@ def _analyze_grid(header: list, rows: list, user_id: int, conn,
     email_idx = header_map["email"]
     first_idx = header_map.get("first_name")
     last_idx = header_map.get("last_name")
-    var_cols = {c: i for c, i in header_map.items() if _VAR_RE.match(c)}
+    # Every other column is a custom variable. Old var spellings still
+    # canonicalise to variableN; anything else keeps its normalised
+    # header name, so {{email_body}} and {{city}} just work.
+    var_cols = {}
+    for col, idx in header_map.items():
+        if col in ("email", "first_name", "last_name"):
+            continue
+        match = _VAR_RE.match(col)
+        if match:
+            var_cols[col] = ("variable" + match.group(1), idx)
+        else:
+            name = normalise_var_name(col)
+            if name:
+                var_cols[col] = (name, idx)
 
     # Blank rows are skipped entirely, not counted as data rows,
     # not invalid, not part of the row cap.
@@ -76,11 +134,7 @@ def _analyze_grid(header: list, rows: list, user_id: int, conn,
             continue
         seen[email] = True
         custom = {}
-        for col, idx in var_cols.items():
-            # Every var spelling is canonicalised to variableN
-            # (var1 / var_1 / variable1 all become variable1), so
-            # {{variable1}} tokens match imported contacts.
-            key = "variable" + _VAR_RE.match(col).group(1)
+        for col, (key, idx) in var_cols.items():
             if idx < len(row) and row[idx].strip():
                 custom[key] = row[idx].strip()[:1000]
         valid[email] = {
@@ -107,11 +161,20 @@ def _analyze_grid(header: list, rows: list, user_id: int, conn,
     for data in valid.values():
         data["suppressed"] = data["email"] in suppressed
 
+    custom_keys = set()
+    for data in valid.values():
+        if data.get("custom_data"):
+            try:
+                custom_keys.update(json.loads(data["custom_data"]).keys())
+            except Exception:
+                pass
+
     return {
         "ok": True,
         "total_rows": len(rows),
         "suppressed_count": sum(1 for d in valid.values() if d["suppressed"]),
         "valid_count": len(valid),
+        "custom_keys": sorted(custom_keys),
         "sample_valid": list(valid.values())[:10],
         "invalid": invalid[:DETAIL_CAP],
         "invalid_count": len(invalid),
