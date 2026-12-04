@@ -11,5 +11,10 @@ __pycache__/
 # PyInstaller build output — never commit
 build/
 dist/
+# Nuitka build output — never commit
+main.build/
+main.dist/
+main.onefile-build/
+dist-nuitka/
 storage/attachments/*
 !storage/attachments/.gitkeep

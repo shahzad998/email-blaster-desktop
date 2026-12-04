@@ -68,3 +68,11 @@ python -m PyInstaller EmailBlaster.spec
 
 The exe is created at `dist\EmailBlaster.exe`. Keep it in the project
 folder, or move `email_blaster.db` with it.
+
+Or build with Nuitka instead (compiles the code to machine code, so
+the source cannot be unpacked and read like a PyInstaller exe):
+double-click `build-exe-nuitka.bat`. It needs a C compiler on
+Windows: Visual Studio Build Tools with the C++ workload, or add
+the mingw64 option to the command in the bat file. The exe is
+created at `dist-nuitka\EmailBlaster.exe`. First build takes
+several minutes.

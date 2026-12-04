@@ -2475,6 +2475,26 @@ class FrozenPathsTest(unittest.TestCase):
         self.assertEqual(lines[2], "/tmp/fakebin/settings.json")
 
 
+    def test_nuitka_compiled_uses_launch_folder_as_base_dir(self):
+        import textwrap
+        code = textwrap.dedent("""\
+            import os
+            import sys
+            sys.argv = ["/tmp/fakebin/EmailBlaster.exe"]
+            from app import config
+            config.__compiled__ = object()
+            print(config._base_dir())
+            print(os.path.join(config._base_dir(), "email_blaster.db"))
+            """)
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out = subprocess.run([sys.executable, "-c", code], cwd=root,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.strip().splitlines()
+        self.assertEqual(lines[0], "/tmp/fakebin")
+        self.assertEqual(lines[1], "/tmp/fakebin/email_blaster.db")
+
+
 class TemplateRotationTest(unittest.TestCase):
     """A campaign with templates attached rotates randomly through them
     at send time, like the SMTP pool rotates servers."""

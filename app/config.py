@@ -30,14 +30,25 @@ DEFAULTS = {
     "attachment_max_total_bytes": 7 * 1024 * 1024,
 }
 
-if getattr(sys, "frozen", False):
-    # PyInstaller onefile build: __file__ points inside the temp unpack
-    # dir (deleted when the app exits), so the database, settings,
-    # session, SMTP key and attachments must live next to the .exe
-    # instead — otherwise every launch would start with an empty DB.
-    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
-else:
-    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def _base_dir() -> str:
+    """Where the DB, settings, session and license files live.
+
+    PyInstaller onefile and Nuitka onefile both unpack to a temp dir
+    that is deleted when the app exits, so the data must live next to
+    the .exe instead, otherwise every launch would start with an empty
+    DB. Nuitka does NOT set sys.frozen (its marker is the module
+    attribute __compiled__), and in a Nuitka onefile build
+    sys.executable points at the unpacked temp binary, so the exe
+    folder comes from sys.argv[0], the path the user launched."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    if globals().get("__compiled__") is not None:
+        launched = sys.argv[0] if sys.argv and sys.argv[0] else sys.executable
+        return os.path.dirname(os.path.abspath(launched))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+BASE_DIR = _base_dir()
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 DB_PATH = os.path.join(BASE_DIR, "email_blaster.db")
 # Login session (24 h): a random token whose hash lives in the DB
