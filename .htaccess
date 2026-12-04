@@ -1,0 +1,9 @@
+# If this whole folder is ever placed inside a web root (htdocs),
+# block direct web access to the Python source and local data files.
+# PHP files still run normally; only these types are denied.
+<FilesMatch "\.(py|pyc|db|db-journal|db-shm|db-wal|key|spec)$">
+    Require all denied
+</FilesMatch>
+<FilesMatch "^(\.session\.json|settings\.json|config\.php)$">
+    Require all denied
+</FilesMatch>

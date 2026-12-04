@@ -1,0 +1,5 @@
+# Never serve config.php as text, even if PHP stops working.
+# Other PHP files still run normally.
+<Files "config.php">
+    Require all denied
+</Files>

@@ -4,6 +4,7 @@ email_blaster.db-*
 .smtp_key
 .session.json
 settings.json
+backend/config.php
 __pycache__/
 *.pyc
 # PyInstaller build output — never commit
